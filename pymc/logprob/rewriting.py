@@ -67,7 +67,14 @@ from pytensor.tensor.subtensor import (
 )
 from pytensor.tensor.variable import TensorVariable
 
-from pymc.logprob.abstract import PromisedValuedRV, ValuedRV, valued_rv
+from pymc.logprob.abstract import (
+    LogprobQuery,
+    MeasurableOp,
+    PromisedValuedRV,
+    ValuedRV,
+    _logprob_helper,
+    logprob_query,
+)
 from pymc.logprob.utils import DiracDelta
 from pymc.pytensorf import toposort_replace
 
@@ -200,6 +207,7 @@ logprob_rewrites_db.register(
 # "up" through the random/measurable variables and into their inputs.
 measurable_ir_rewrites_db.register("subtensor_lift", local_subtensor_rv_lift, "basic")
 
+
 # These rewrites are used to introduce specialized operations with better logprob graphs
 specialization_ir_rewrites_db = EquilibriumDB()
 specialization_ir_rewrites_db.name = "specialization_ir_rewrites_db"
@@ -219,17 +227,32 @@ logprob_rewrites_db.register(
 )
 
 # Rewrites that remove IR Ops
-cleanup_ir_rewrites_db = LocalGroupDB()
-cleanup_ir_rewrites_db.name = "cleanup_ir_rewrites_db"
+final_ir_rewrites_db = LocalGroupDB()
+final_ir_rewrites_db.name = "final_ir_rewrites_db"
 logprob_rewrites_db.register(
-    "cleanup_ir_rewrites",
-    TopoDB(cleanup_ir_rewrites_db, order="out_to_in", ignore_newtrees=True, failure_callback=None),
-    "cleanup",
+    "final_ir_rewrites",
+    TopoDB(final_ir_rewrites_db, order="in_to_out", ignore_newtrees=True, failure_callback=None),
+    "basic",
     position=5,
 )
 
-cleanup_ir_rewrites_db.register("remove_DiracDelta", remove_DiracDelta, "cleanup")
-cleanup_ir_rewrites_db.register("local_remove_valued_rv", local_remove_valued_rv, "cleanup")
+
+@node_rewriter([LogprobQuery])
+def materialize_rv_queries(fgraph, node):
+    rv, value = node.inputs
+    if isinstance(rv.owner_op, MeasurableOp):
+        logprob_query = node.outputs[0]
+        # If anything else was originally conditioned on the RV besides the query,
+        # we replace the dependency on the (potentially derived/inverted value)
+        return {
+            rv: value,
+            logprob_query: _logprob_helper(rv, value),
+        }
+
+
+final_ir_rewrites_db.register("materialize_rv_queries", materialize_rv_queries, "basic")
+final_ir_rewrites_db.register("remove_DiracDelta", remove_DiracDelta, "basic")
+final_ir_rewrites_db.register("local_remove_valued_rv", local_remove_valued_rv, "basic")
 
 
 def construct_ir_fgraph(
@@ -276,8 +299,14 @@ def construct_ir_fgraph(
     cloned_values = tuple(v.clone() for v in rv_values.values())
     ir_rv_values = dict(zip(fgraph.outputs, cloned_values))
 
-    replacements = tuple((rv, valued_rv(rv, value)) for rv, value in ir_rv_values.items())
-    toposort_replace(fgraph, replacements, reverse=True)
+    # replacements = tuple((rv, valued_rv(rv, value)) for rv, value in ir_rv_values.items())
+    # toposort_replace(fgraph, replacements, reverse=True)
+
+    for rv, value in ir_rv_values.items():
+        query = logprob_query(rv, value)
+        fgraph.add_output(query, import_missing=True)
+    fgraph.dprint()
+    print("\n", "#" * 50, "\n")
 
     if ir_rewriter is None:
         ir_rewriter = logprob_rewrites_db.query(logprob_rewrites_basic_query)
@@ -287,6 +316,7 @@ def construct_ir_fgraph(
     replacements = tuple((cloned_v, v) for v, cloned_v in zip(rv_values.values(), cloned_values))
     toposort_replace(fgraph, replacements=replacements, reverse=True)
 
+    fgraph.dprint()
     return fgraph
 
 

@@ -119,6 +119,7 @@ from pytensor.tensor.math import (
 from pytensor.tensor.variable import TensorVariable
 
 from pymc.logprob.abstract import (
+    LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
     _icdf,
@@ -128,6 +129,7 @@ from pymc.logprob.abstract import (
     _logcdf_helper,
     _logprob,
     _logprob_helper,
+    logprob_query,
 )
 from pymc.logprob.rewriting import measurable_ir_rewrites_db
 from pymc.logprob.utils import (
@@ -572,7 +574,29 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
         measurable_input_idx=measurable_input_idx,
     )
     transform_out = transform_op.make_node(*transform_inputs).default_output()
-    return [transform_out]
+    # return [transform_out]
+
+
+@node_rewriter([LogprobQuery])
+def measurable_tranforms(fgraph: FunctionGraph, node: Apply) -> list[Variable] | None:
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case pt.exp, x:
+            new_expr = x
+            new_value = pt.log(value)
+            log_jac_det = -value
+        case pt.log, x:
+            new_expr = x
+            new_value = pt.exp(value)
+            log_jac_det = value
+        case _:
+            return None
+
+    query = node.outputs[0]
+    return {
+        # new_expr: new_value,
+        query: logprob_query(new_expr, new_value) + log_jac_det,
+    }
 
 
 measurable_ir_rewrites_db.register(
@@ -606,6 +630,7 @@ measurable_ir_rewrites_db.register(
     "transform",
 )
 
+
 measurable_ir_rewrites_db.register(
     "measurable_sub_to_neg",
     measurable_sub_to_neg,
@@ -635,8 +660,8 @@ measurable_ir_rewrites_db.register(
 )
 
 measurable_ir_rewrites_db.register(
-    "find_measurable_transforms",
-    find_measurable_transforms,
+    "measurable_transforms",
+    measurable_tranforms,
     "basic",
     "transform",
 )

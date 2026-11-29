@@ -54,6 +54,7 @@ from pytensor.tensor.reshape import JoinDims, SplitDims, join_dims, split_dims
 from pytensor.tensor.rewriting.basic import elemwise_of
 
 from pymc.logprob.abstract import (
+    LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
     ValuedRV,
@@ -63,6 +64,7 @@ from pymc.logprob.abstract import (
     _logcdf_helper,
     _logprob,
     _logprob_helper,
+    logprob_query,
     promised_valued_rv,
 )
 from pymc.logprob.censoring import MeasurableRound
@@ -217,6 +219,41 @@ def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
         return None
 
     return MeasurableSplit(node.op.len_splits, node.op.axis).make_node(x, splits).outputs
+
+
+@node_rewriter([LogprobQuery])
+def measurable_split(fgraph, node):
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case Split(axis=axis), x, splits_size:
+            pass
+        case _:
+            return None
+
+    split_node = expr.owner
+    ys = split_node.outputs
+
+    clients = fgraph.clients
+    client_queries = []
+    for y in ys:
+        y_clients = clients.get(y, ())
+        if len(y_clients) != 2:
+            return None  # FIXME
+
+        for y_client, idx in y_clients:
+            if idx == 0 and isinstance(y_client.op, LogprobQuery):
+                break  # Should check the other input is not a LogProbQuery as well
+        else:  # no-break
+            return None  # Did not find the one expected LogProbQuery
+        client_queries.append(y_client)
+
+    joined_values = pt.join(0, *(client.inputs[1] for client in client_queries))
+    joined_query = logprob_query(x, joined_values)
+    split_queries = pt.split(joined_query, splits_size=splits_size, axis=axis)
+    return {
+        client_query.outputs[0]: split_query
+        for client_query, split_query in zip(client_queries, split_queries)
+    }
 
 
 @_logprob.register(MeasurableSplit)
@@ -721,8 +758,8 @@ early_measurable_ir_rewrites_db.register(
 )
 
 measurable_ir_rewrites_db.register(
-    "find_measurable_splits",
-    find_measurable_splits,
+    "measurable_split",
+    measurable_split,
     "basic",
     "tensor",
 )

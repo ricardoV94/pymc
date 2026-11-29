@@ -25,7 +25,7 @@ from pytensor.graph.rewriting.basic import GraphRewriter, in2out, node_rewriter
 from pytensor.tensor.variable import TensorVariable
 
 from pymc.logprob.abstract import MeasurableOp, ValuedRV, _logprob, valued_rv
-from pymc.logprob.rewriting import cleanup_ir_rewrites_db
+from pymc.logprob.rewriting import final_ir_rewrites_db
 from pymc.logprob.transforms import Transform
 from pymc.logprob.utils import get_related_valued_nodes
 
@@ -251,7 +251,7 @@ def remove_TransformedValueRVs(fgraph, node):
     return node.inputs
 
 
-cleanup_ir_rewrites_db.register(
+final_ir_rewrites_db.register(
     "remove_TransformedValues",
     remove_TransformedValues,
     "cleanup",
@@ -259,7 +259,7 @@ cleanup_ir_rewrites_db.register(
 )
 
 
-cleanup_ir_rewrites_db.register(
+final_ir_rewrites_db.register(
     "remove_TransformedValueRVs",
     remove_TransformedValueRVs,
     "cleanup",

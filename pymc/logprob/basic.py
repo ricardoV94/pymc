@@ -521,8 +521,9 @@ def conditional_logp(
     """
     fgraph = construct_ir_fgraph(rv_values, ir_rewriter=ir_rewriter)
 
-    if extra_rewrites is not None:
-        extra_rewrites.rewrite(fgraph)
+    values = rv_values.values()
+    logprob_exprs = fgraph.outputs[len(values) :]
+    return dict(zip(values, logprob_exprs, strict=True))
 
     # Walk the graph from its inputs to its outputs and construct the
     # log-probability

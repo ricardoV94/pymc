@@ -79,7 +79,7 @@ from pymc.distributions.dist_math import (
     check_icdf_value,
     check_parameters,
     clipped_beta_rvs,
-    i0e,
+    # i0e,
     log_diff_normal_cdf,
     log_normal,
     logpow,

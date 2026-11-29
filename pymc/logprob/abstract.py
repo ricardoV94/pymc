@@ -325,3 +325,17 @@ class PromisedValuedRV(Op):
 
 
 promised_valued_rv = PromisedValuedRV()
+
+
+class LogprobQuery(Op):
+    """Op that represents a logprob query of an expression evaluated at a value"""
+
+    def make_node(self, expr, value):
+        logprob_var = expr.type()  # FIXME
+        return Apply(self, [expr, value], [logprob_var])
+
+    def perform(self, node, inputs, output_storage):
+        raise NotImplementedError("LogProbQuery should not be present in the final graph!")
+
+
+logprob_query = LogprobQuery()

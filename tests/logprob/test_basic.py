@@ -498,3 +498,29 @@ def test_broadcasted_logp_does_not_reference_rv():
         pm.CustomDist("x", np.ones(3), logp=logp)
 
     assert_no_rvs(m.logp())
+
+
+def test_branching_and_invertibility():
+    # Test that logprob inference can handle indepedent multi-output chains and conditioning on inverted values
+    x = pt.random.normal(scale=[2, 3], size=2)
+    x1, x2 = pt.split(x, splits_size=[1, 1])
+    y1 = pt.log(x1)
+    y2 = pt.exp(x2)
+    z = pt.random.normal(loc=x)
+
+    y1_vv = y1.type(name="y1_vv")
+    y2_vv = y2.type(name="y2_vv")
+    z_vv = z.type(name="z_vv")
+    logp_terms = list(conditional_logp({y1: y1_vv, y2: y2_vv, z: z_vv}).values())
+    assert_no_rvs(logp_terms)
+    logp_fn = pytensor.function([y1_vv, y2_vv, z_vv], logp_terms)
+
+    y1_test = np.pi
+    y2_test = np.e
+    y1_exp_test = np.exp(y1_test)
+    y2_log_test = np.log(y2_test)
+    z_test = [0, 1]
+    y1_logp, y2_logp, z_logp = logp_fn([y1_test], [y2_test], z_test)
+    np.testing.assert_allclose(y1_logp, stats.norm.logpdf(y1_exp_test, scale=2) + y1_test)
+    np.testing.assert_allclose(y2_logp, stats.norm.logpdf(y2_log_test, scale=3) - y2_test)
+    np.testing.assert_allclose(z_logp, stats.norm.logpdf(z_test, loc=[y1_exp_test, y2_log_test]))
