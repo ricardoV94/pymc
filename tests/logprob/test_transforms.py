@@ -404,7 +404,6 @@ class TestLocScaleRVTransform:
 
 class TestPowerRVTransform:
     @pytest.mark.parametrize("numerator", (1.0, 2.0))
-    @pytest.mark.xfail(reason="Cumulative queries for reciprocals of Gamma RVs are deferred")
     def test_reciprocal_rv_transform(self, numerator):
         shape = 3
         scale = 5

@@ -41,6 +41,7 @@ from collections.abc import Sequence
 from functools import singledispatch
 
 from pytensor.graph import Apply, Op, Variable
+from pytensor.graph.type import Type
 from pytensor.graph.utils import MetaType
 from pytensor.tensor import TensorVariable, log1mexp
 from pytensor.tensor.blockwise import Blockwise
@@ -172,8 +173,26 @@ def _icdf_helper(rv, value):
 class MeasurableOp(abc.ABC):
     """An operation whose outputs can be assigned a measure/log-probability."""
 
+    supp_axes: tuple[int, ...] | None = None
+    # Rank of the logprob tensor when the value has the same rank as the expression.
+    measure_rank: int | None = None
+
+    @property
+    def ndim_supp(self) -> int | None:
+        return None if self.supp_axes is None else len(self.supp_axes)
+
 
 MeasurableOp.register(RandomVariable)
+
+
+def get_support_axes(rv: TensorVariable) -> tuple[int, ...] | None:
+    """Return support axes in the coordinates of the measurable tensor."""
+    op = rv.owner_op
+    if (axes := getattr(op, "supp_axes", None)) is not None:
+        return axes
+    if (ndim_supp := getattr(op, "ndim_supp", None)) is not None:
+        return tuple(range(rv.ndim - ndim_supp, rv.ndim))
+    return None
 
 
 class MeasurableElemwise(MeasurableOp, Elemwise):
@@ -327,6 +346,29 @@ class PromisedValuedRV(Op):
 promised_valued_rv = PromisedValuedRV()
 
 
+class UnknownLogprobType(Type):
+    """A probability query whose result dtype and rank have yet to be determined."""
+
+    __props__ = ("dtype", "ndim")
+
+    def __init__(self, dtype: str | None = None, ndim: int | None = None):
+        self.dtype = dtype
+        self.ndim = ndim
+
+    def is_super(self, other):
+        return (
+            hasattr(other, "dtype")
+            and (self.dtype is None or self.dtype == other.dtype)
+            and (self.ndim is None or self.ndim == getattr(other, "ndim", None))
+        )
+
+    def filter(self, data, strict=False, allow_downcast=None):
+        raise TypeError("An unresolved probability query has no numerical value")
+
+
+unknown_logprob_type = UnknownLogprobType()
+
+
 class AbstractLogprobQuery(Op):
     """A probability query on an expression and a value."""
 
@@ -339,7 +381,15 @@ class AbstractLogprobQuery(Op):
 
 
 class LogprobQuery(AbstractLogprobQuery):
-    pass
+    __props__ = ("result_type",)
+    __str__ = AbstractLogprobQuery.__str__
+
+    def __init__(self, result_type=None):
+        self.result_type = result_type
+
+    def make_node(self, expr, value):
+        result_type = unknown_logprob_type if self.result_type is None else self.result_type
+        return Apply(self, [expr, value], [result_type()])
 
 
 class LogCDFQuery(AbstractLogprobQuery):

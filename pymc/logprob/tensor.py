@@ -63,6 +63,7 @@ from pymc.logprob.abstract import (
     _logcdf_helper,
     _logprob,
     _logprob_helper,
+    get_support_axes,
     promised_valued_rv,
 )
 from pymc.logprob.censoring import MeasurableRound
@@ -201,11 +202,47 @@ def find_measurable_stacks(fgraph, node) -> list[TensorVariable] | None:
     return [measurable_stack]
 
 
+class MeasurableSplit(MeasurableOp, Split):
+    """A placeholder used to specify a log-likelihood for a split sub-graph."""
+
+    __props__ = (*Split.__props__, "supp_axes", "measure_rank", "logprob_axis")
+    __str__ = Split.__str__
+
+    def __init__(self, len_splits, axis, supp_axes, measure_rank, logprob_axis):
+        super().__init__(len_splits, axis)
+        self.supp_axes = supp_axes
+        self.measure_rank = measure_rank
+        self.logprob_axis = logprob_axis
+
+
+@node_rewriter([Split])
+def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
+    if isinstance(node.op, MeasurableOp):
+        return None
+
+    x, splits = node.inputs
+    if not filter_measurable_variables([x]):
+        return None
+
+    supp_axes = get_support_axes(x)
+    axis = node.op.axis
+    if supp_axes is None or axis in supp_axes:
+        return None
+
+    measure_rank = x.ndim - len(supp_axes)
+    logprob_axis = axis - sum(supp_axis < axis for supp_axis in supp_axes)
+    return (
+        MeasurableSplit(node.op.len_splits, axis, supp_axes, measure_rank, logprob_axis)
+        .make_node(x, splits)
+        .outputs
+    )
+
+
 @node_rewriter([AbstractLogprobQuery])
 def measurable_split(fgraph, node):
     expr, value = node.inputs
     match expr.owner_op_and_inputs:
-        case Split(axis=axis), x, splits_size:
+        case MeasurableSplit(axis=axis, logprob_axis=logprob_axis), x, splits_size:
             pass
         case _:
             return None
@@ -223,8 +260,10 @@ def measurable_split(fgraph, node):
 
     joined_values = pt.join(axis, *(client.inputs[1] for client in client_queries))
     joined_query = node.op(x, joined_values)
+    if not isinstance(joined_query, TensorVariable):
+        return None
     split_queries = pt.split(
-        joined_query, splits_size, n_splits=expr.owner.op.len_splits, axis=axis
+        joined_query, splits_size, n_splits=expr.owner.op.len_splits, axis=logprob_axis
     )
     return {
         client_query.outputs[0]: split_query
@@ -696,6 +735,13 @@ measurable_ir_rewrites_db.register(
 early_measurable_ir_rewrites_db.register(
     "find_measurable_stacks",
     find_measurable_stacks,
+    "basic",
+    "tensor",
+)
+
+measurable_ir_rewrites_db.register(
+    "find_measurable_splits",
+    find_measurable_splits,
     "basic",
     "tensor",
 )

@@ -75,27 +75,43 @@ from pytensor.scalar import (
     Softplus,
     Sqr,
     Sqrt,
-    Sub,
     Tanh,
-    TrueDiv,
 )
-from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.math import (
+    abs,
+    add,
+    arccos,
+    arccosh,
+    arcsin,
+    arcsinh,
+    arctan,
+    arctanh,
+    cosh,
+    erf,
+    erfc,
+    erfcinv,
+    erfcx,
+    erfinv,
+    exp,
     exp2,
     expm1,
+    log,
     log1mexp,
     log1p,
     log2,
     log10,
+    mul,
     neg,
     pow,
     reciprocal,
     sigmoid,
+    sinh,
     softplus,
     sqr,
     sqrt,
     sub,
+    tanh,
     true_div,
     variadic_add,
     variadic_mul,
@@ -103,9 +119,6 @@ from pytensor.tensor.math import (
 from pytensor.tensor.variable import TensorVariable
 
 from pymc.logprob.abstract import (
-    ICDFQuery,
-    LogCCDFQuery,
-    LogCDFQuery,
     LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
@@ -114,6 +127,7 @@ from pymc.logprob.abstract import (
     _logccdf_helper,
     _logcdf,
     _logcdf_helper,
+    get_support_axes,
     logprob_query,
 )
 from pymc.logprob.rewriting import measurable_ir_rewrites_db
@@ -163,6 +177,9 @@ class Transform(abc.ABC):
 class MeasurableTransform(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a transformed measurable variable."""
 
+    __props__ = (*MeasurableElemwise.__props__, "measurable_input_idx", "supp_axes", "measure_rank")
+    __str__ = MeasurableElemwise.__str__
+
     valid_scalar_types = (
         Exp,
         Log,
@@ -190,9 +207,19 @@ class MeasurableTransform(MeasurableElemwise):
     transform_elemwise: Transform
     measurable_input_idx: int
 
-    def __init__(self, *args, transform: Transform, measurable_input_idx: int, **kwargs):
+    def __init__(
+        self,
+        *args,
+        transform: Transform,
+        measurable_input_idx: int,
+        supp_axes,
+        measure_rank,
+        **kwargs,
+    ):
         self.transform_elemwise = transform
         self.measurable_input_idx = measurable_input_idx
+        self.supp_axes = supp_axes
+        self.measure_rank = measure_rank
         super().__init__(*args, **kwargs)
 
 
@@ -411,16 +438,34 @@ def measurable_power_exponent_to_exp(fgraph, node):
     return [pt.exp(pt.log(base) * inp_exponent)]
 
 
-@node_rewriter([LogCDFQuery, LogCCDFQuery, ICDFQuery])
-def measurable_cumulative_transform(fgraph: FunctionGraph, query: Apply) -> list[Variable] | None:
-    """Use the existing cumulative rules for a directly measurable Elemwise input."""
-    expr, value = query.inputs
-    if not isinstance(expr.owner_op, Elemwise) or isinstance(expr.owner_op, MeasurableOp):
-        return None
-
-    node = expr.owner
-    scalar_op = node.op.scalar_op
-    if type(scalar_op) not in _ELEMWISE_TRANSFORMS and not isinstance(scalar_op, Add | Mul | Pow):
+@node_rewriter(
+    [
+        exp,
+        log,
+        add,
+        mul,
+        pow,
+        abs,
+        sinh,
+        cosh,
+        tanh,
+        arcsin,
+        arccos,
+        arctan,
+        arcsinh,
+        arccosh,
+        arctanh,
+        erf,
+        erfc,
+        erfcx,
+        erfinv,
+        erfcinv,
+    ]
+)
+def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Variable] | None:
+    """Find measurable transformations from Elemwise operators."""
+    # Node was already converted
+    if isinstance(node.op, MeasurableOp):
         return None
 
     # Check that we have a single source of measurement
@@ -449,6 +494,7 @@ def measurable_cumulative_transform(fgraph: FunctionGraph, query: Apply) -> list
     if check_potential_measurability(other_inputs):
         return None
 
+    scalar_op = node.op.scalar_op
     measurable_input_idx = 0
     transform_inputs: tuple[TensorVariable, ...] = (measurable_input,)
     transform: Transform
@@ -480,74 +526,45 @@ def measurable_cumulative_transform(fgraph: FunctionGraph, query: Apply) -> list
     else:
         transform = _ELEMWISE_TRANSFORMS[type(scalar_op)]()
 
+    supp_axes = get_support_axes(measurable_input)
     transform_op = MeasurableTransform(
         scalar_op=scalar_op,
         transform=transform,
         measurable_input_idx=measurable_input_idx,
+        supp_axes=supp_axes,
+        measure_rank=None if supp_axes is None else measurable_output.ndim - len(supp_axes),
     )
     transform_out = transform_op.make_node(*transform_inputs).default_output()
-    return [query.op(transform_out, value)]
+    return [transform_out]
 
 
 @node_rewriter([LogprobQuery])
 def measurable_transform_query(fgraph, node):
     expr, value = node.inputs
-    if not isinstance(expr.owner_op, Elemwise):
+    op = expr.owner_op
+    if not isinstance(op, MeasurableTransform):
         return None
 
-    scalar_op = expr.owner_op.scalar_op
-    inputs = expr.owner.inputs
-    measurable = [inp for inp in inputs if check_potential_measurability([inp])]
-    if len(measurable) != 1:
-        return None
-    [x] = measurable
-    other_inputs = [inp for inp in inputs if inp is not x]
+    params = list(expr.owner.inputs)
+    x = params.pop(op.measurable_input_idx)
+    transform = op.transform_elemwise
+    is_negated = find_negated_var(expr) is not None
+    backward = -value if is_negated else transform.backward(value, *params)
 
     [query] = node.outputs
-    params = ()
-    match scalar_op:
-        case Add():
-            replacement = logprob_query(x, value - variadic_add(*other_inputs))
-            return [replacement] if query.type.is_super(replacement.type) else None
-        case Sub():
-            left, right = inputs
-            replacement = logprob_query(x, value + right if x is left else left - value)
-            return [replacement] if query.type.is_super(replacement.type) else None
-        case TrueDiv():
-            numerator, denominator = inputs
-            replacement = logprob_query(numerator * pt.pow(denominator, -1.0), value)
-            return [replacement] if query.type.is_super(replacement.type) else None
-        case Mul():
-            if find_negated_var(expr) is not None:
-                replacement = logprob_query(x, -value)
-                return [replacement] if query.type.is_super(replacement.type) else None
-            params = (variadic_mul(*other_inputs),)
-            transform = ScaleTransform(transform_args_fn=lambda scale: scale)
-        case Pow():
-            if x is not inputs[0]:
-                return None
-            try:
-                power = pt.get_underlying_scalar_constant_value(other_inputs[0]).item()
-            except NotScalarConstantError:
-                return None
-            if power == 0:
-                return None
-            transform = PowerTransform(power=power)
-        case _:
-            transform_class = _ELEMWISE_TRANSFORMS.get(type(scalar_op))
-            if transform_class is None:
-                return None
-            transform = transform_class()
+    if isinstance(op.scalar_op, Add) or is_negated:
+        replacement = logprob_query(x, backward)
+        return [replacement] if query.type.is_super(replacement.type) else None
 
-    backward = transform.backward(value, *params)
-    if isinstance(backward, tuple):
-        logp = pt.logaddexp(*(logprob_query(x, branch) for branch in backward))
-    else:
-        logp = logprob_query(x, backward)
+    branches = backward if isinstance(backward, tuple) else (backward,)
+    logps = [logprob_query(x, branch) for branch in branches]
+    if any(not isinstance(logp, TensorVariable) for logp in logps):
+        return None
+    logp = logps[0] if len(logps) == 1 else pt.logaddexp(*logps)
 
     log_jac_det = transform.log_jac_det(value, *params)
     valid = ~pt.isnan(log_jac_det)
-    if isinstance(scalar_op, Exp):
+    if isinstance(op.scalar_op, Exp):
         valid = valid & (value > 0)
 
     replacement = pt.switch(valid, logp + log_jac_det, -np.inf)
@@ -615,8 +632,8 @@ measurable_ir_rewrites_db.register(
 )
 
 measurable_ir_rewrites_db.register(
-    "measurable_cumulative_transform",
-    measurable_cumulative_transform,
+    "find_measurable_transforms",
+    find_measurable_transforms,
     "basic",
     "transform",
 )
