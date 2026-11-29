@@ -41,13 +41,18 @@ from collections.abc import Sequence
 from enum import Enum, auto
 from functools import singledispatch
 
+from pytensor import config
 from pytensor.graph import Apply, Op, Variable
+from pytensor.graph.type import Type
 from pytensor.graph.utils import MetaType
 from pytensor.tensor import TensorVariable, log1mexp
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.random.op import RandomVariable
-from pytensor.tensor.type import discrete_dtypes, float_dtypes
+from pytensor.tensor.type import TensorType, discrete_dtypes, float_dtypes
+from pytensor.tensor.utils import broadcast_static_dim_lengths
+from pytensor.xtensor.math import log1mexp as xtensor_log1mexp
+from pytensor.xtensor.type import XTensorVariable
 
 
 @singledispatch
@@ -139,7 +144,9 @@ def _logccdf_helper(rv, value):
         logccdf = _logccdf(rv.owner.op, value, *rv.owner.inputs)
     except NotImplementedError:
         logcdf = _logcdf_helper(rv, value)
-        logccdf = log1mexp(logcdf)
+        logccdf = (
+            xtensor_log1mexp(logcdf) if isinstance(logcdf, XTensorVariable) else log1mexp(logcdf)
+        )
 
     if rv.name:
         logccdf.name = f"{rv.name}_logccdf"
@@ -243,6 +250,99 @@ class MeasurableElemwise(MeasurableOp, Elemwise):
 
 class MeasurableBlockwise(MeasurableOp, Blockwise):
     """Base class for Measurable Blockwise variables."""
+
+
+class UnknownLogprobType(Type):
+    """A probability query whose result dtype and rank have yet to be determined."""
+
+    __props__ = ("dtype", "ndim")
+
+    def __init__(self, dtype: str | None = None, ndim: int | None = None):
+        self.dtype = dtype
+        self.ndim = ndim
+
+    def is_super(self, other):
+        return (
+            hasattr(other, "dtype")
+            and (self.dtype is None or self.dtype == other.dtype)
+            and (self.ndim is None or self.ndim == getattr(other, "ndim", None))
+        )
+
+    def filter(self, data, strict=False, allow_downcast=None):
+        raise TypeError("An unresolved probability query has no numerical value")
+
+
+unknown_logprob_type = UnknownLogprobType()
+
+
+class AbstractLogprobQuery(Op):
+    """A probability query on an expression and a value."""
+
+    __props__ = ("result_type",)
+    __str__ = Op.__str__
+
+    def __init__(self, result_type=None):
+        self.result_type = result_type
+
+    def make_node(self, expr, value):
+        result_type = unknown_logprob_type if self.result_type is None else self.result_type
+        return Apply(self, [expr, value], [result_type()])
+
+    def perform(self, node, inputs, output_storage):
+        raise NotImplementedError("Probability queries must be resolved before evaluation")
+
+    def result_axes(self, ndim, supp_axes):
+        """Return the expression axes retained in the query result."""
+        return tuple(axis for axis in range(ndim) if axis not in supp_axes)
+
+    def result_dtype(self, expr):
+        return expr.dtype if expr.dtype in float_dtypes else config.floatX
+
+    def infer_result_type(self, expr, value, supp_axes):
+        """Infer the tensor type of the query result from the support axes."""
+        expr_shape = expr.type.shape
+        value_shape = value.type.shape
+        n_batch = max(value.ndim - expr.ndim, 0)
+        aligned_shape = (1,) * max(expr.ndim - value.ndim, 0) + value_shape[n_batch:]
+        shape = value_shape[:n_batch] + tuple(
+            broadcast_static_dim_lengths((expr_shape[axis], aligned_shape[axis]))
+            for axis in self.result_axes(expr.ndim, supp_axes)
+        )
+        dtype = self.result_type.dtype if self.result_type is not None else self.result_dtype(expr)
+        return TensorType(dtype, shape=shape)
+
+    def with_inferred_result_type(self, expr, value, supp_axes):
+        """Build a query with a concrete result type from the known support axes."""
+        return type(self)(self.infer_result_type(expr, value, supp_axes))(expr, value)
+
+
+class LogprobQuery(AbstractLogprobQuery):
+    pass
+
+
+class LogCDFQuery(AbstractLogprobQuery):
+    pass
+
+
+class LogCCDFQuery(AbstractLogprobQuery):
+    pass
+
+
+class ICDFQuery(AbstractLogprobQuery):
+    def result_axes(self, ndim, supp_axes):
+        # The quantile result retains the RV's support axes. The shared type
+        # inference currently expects the probability input to have those axes too.
+        return tuple(range(ndim))
+
+    def result_dtype(self, expr):
+        # Quantiles of integer-valued variables can return NaN.
+        return config.floatX if expr.dtype in discrete_dtypes else expr.dtype
+
+
+logprob_query = LogprobQuery()
+logcdf_query = LogCDFQuery()
+logccdf_query = LogCCDFQuery()
+icdf_query = ICDFQuery()
 
 
 class ValuedRV(Op):

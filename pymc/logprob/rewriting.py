@@ -35,9 +35,13 @@
 #   SOFTWARE.
 
 from collections.abc import Sequence
+from functools import partial
+
+import numpy as np
+import pytensor.tensor as pt
 
 from pytensor.compile.mode import optdb
-from pytensor.graph.basic import Variable
+from pytensor.graph.basic import AtomicVariable, Variable
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting.basic import (
@@ -56,6 +60,7 @@ from pytensor.graph.traversal import ancestors, truncated_graph_inputs
 from pytensor.tensor.basic import Alloc
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.random.rewriting import local_subtensor_rv_lift
+from pytensor.tensor.random.type import RandomType
 from pytensor.tensor.rewriting.basic import register_canonicalize
 from pytensor.tensor.rewriting.math import local_exp_over_1_plus_exp
 from pytensor.tensor.rewriting.shape import ShapeOptimizer
@@ -65,14 +70,37 @@ from pytensor.tensor.subtensor import (
     IncSubtensor,
     Subtensor,
 )
+from pytensor.tensor.type import TensorType
 from pytensor.tensor.variable import TensorVariable
 
-from pymc.logprob.abstract import PromisedValuedRV, ValuedRV, valued_rv
+from pymc.logprob.abstract import (
+    AbstractLogprobQuery,
+    ICDFQuery,
+    LogCCDFQuery,
+    LogCDFQuery,
+    LogprobQuery,
+    MeasurableOp,
+    PromisedValuedRV,
+    ValuedRV,
+    _icdf_helper,
+    _logccdf_helper,
+    _logcdf_helper,
+    _logprob_helper,
+    valued_rv as legacy_valued_rv,
+)
 from pymc.logprob.utils import DiracDelta
 from pymc.pytensorf import toposort_replace
 
 inc_subtensor_ops = (IncSubtensor, AdvancedIncSubtensor)
 subtensor_ops = (AdvancedSubtensor, Subtensor)
+
+
+def _register_logprob_rewrite(db, *tags, name=None):
+    def register(rewrite):
+        db.register(name or rewrite.__name__, rewrite, "basic", *tags)
+        return rewrite
+
+    return register
 
 
 @node_rewriter([ValuedRV])
@@ -118,13 +146,6 @@ def local_lift_DiracDelta(fgraph, node):
     new_value_node = node.op.make_node(dd_val, *node.inputs[1:])
     new_node = dd_inp.owner.op.make_node(new_value_node.outputs[0])
     return new_node.outputs
-
-
-@node_rewriter([DiracDelta])
-def remove_DiracDelta(fgraph, node):
-    r"""Remove `DiracDelta`\s."""
-    dd_val = node.inputs[0]
-    return [dd_val]
 
 
 logprob_rewrites_basic_query = RewriteDatabaseQuery(include=["basic"])
@@ -187,6 +208,7 @@ logprob_rewrites_db.register(
 # their inputs to be measurable.
 measurable_ir_rewrites_db = EquilibriumDB()
 measurable_ir_rewrites_db.name = "measurable_ir_rewrites_db"
+register_measurable_ir = partial(_register_logprob_rewrite, measurable_ir_rewrites_db)
 
 logprob_rewrites_db.register(
     "measurable_ir_rewrites",
@@ -217,6 +239,102 @@ logprob_rewrites_db.register(
     "basic",
     position=4,
 )
+
+logprob_query_rewrites_db = EquilibriumDB()
+logprob_rewrites_db.register("logprob_queries", logprob_query_rewrites_db, "basic", position=4.5)
+register_logprob_query = partial(_register_logprob_rewrite, logprob_query_rewrites_db)
+
+
+@register_logprob_query()
+@node_rewriter([LogprobQuery])
+def dirac_delta_logprob_query(fgraph, node):
+    """Resolve point-mass queries before the final pass removes their wrappers."""
+    expr, value = node.inputs
+    if not isinstance(op := expr.owner_op, DiracDelta):
+        return None
+
+    [point] = expr.owner.inputs
+    value, point = pt.broadcast_arrays(value, point)
+    logp = pt.switch(pt.isclose(value, point, rtol=op.rtol, atol=op.atol), 0.0, -np.inf)
+    if (result_type := node.op.result_type) is not None:
+        logp = result_type.filter_variable(logp.astype(result_type.dtype))
+    return [logp]
+
+
+# Rewrites that materialize queries and remove IR Ops
+final_ir_rewrites_db = LocalGroupDB()
+final_ir_rewrites_db.name = "final_ir_rewrites_db"
+register_final_ir = partial(_register_logprob_rewrite, final_ir_rewrites_db)
+logprob_rewrites_db.register(
+    "final_ir_rewrites",
+    TopoDB(final_ir_rewrites_db, order="in_to_out", ignore_newtrees=True, failure_callback=None),
+    "basic",
+    "cleanup",
+    position=5,
+)
+
+
+@register_final_ir()
+@node_rewriter([AbstractLogprobQuery])
+def materialize_rv_queries(fgraph, node):
+    rv, value = node.inputs
+    if not isinstance(rv.owner_op, MeasurableOp):
+        return None
+
+    queries = [node]
+    try:
+        match node.op:
+            case LogprobQuery():
+                outputs = [out for out in rv.owner.outputs if not isinstance(out.type, RandomType)]
+                if len(outputs) > 1:
+                    # Query peeling has finished, so all sibling observations are visible here.
+                    queries = []
+                    for out in outputs:
+                        clients = [
+                            client
+                            for client, index in fgraph.clients[out]
+                            if index == 0 and isinstance(client.op, LogprobQuery)
+                        ]
+                        if len(clients) != 1:
+                            return None
+                        queries.extend(clients)
+                values = [query.inputs[1] for query in queries]
+                result = _logprob_helper(outputs[0], *values, **fgraph.logprob_kwargs)
+            case LogCDFQuery():
+                result = _logcdf_helper(rv, value)
+            case LogCCDFQuery():
+                result = _logccdf_helper(rv, value)
+            case ICDFQuery():
+                result = _icdf_helper(rv, value)
+            case _:
+                return None
+    except NotImplementedError:
+        return None
+
+    if not isinstance(result, tuple | list):
+        result = [result]
+    elif len(queries) == 1:
+        return None
+    if len(result) != len(queries):
+        return None
+
+    replacements = {}
+    for query, term in zip(queries, result, strict=True):
+        [output] = query.outputs
+        if isinstance(query.op.result_type, TensorType):
+            term = output.type.filter_variable(term.astype(output.dtype))
+        elif not output.type.is_super(term.type):
+            return None
+        replacements[output] = term
+    return replacements
+
+
+@node_rewriter([DiracDelta])
+def remove_DiracDelta(fgraph, node):
+    r"""Remove `DiracDelta`\s."""
+    dd_val = node.inputs[0]
+    return [dd_val]
+
 
 # Rewrites that remove IR Ops
 cleanup_ir_rewrites_db = LocalGroupDB()
@@ -276,7 +394,7 @@ def construct_ir_fgraph(
     cloned_values = tuple(v.clone() for v in rv_values.values())
     ir_rv_values = dict(zip(fgraph.outputs, cloned_values))
 
-    replacements = tuple((rv, valued_rv(rv, value)) for rv, value in ir_rv_values.items())
+    replacements = tuple((rv, legacy_valued_rv(rv, value)) for rv, value in ir_rv_values.items())
     toposort_replace(fgraph, replacements, reverse=True)
 
     if ir_rewriter is None:

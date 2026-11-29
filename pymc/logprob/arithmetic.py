@@ -44,9 +44,10 @@ from pytensor.tensor.random.basic import NormalRV
 from pytensor.tensor.type_other import NoneTypeT
 from pytensor.tensor.variable import TensorVariable
 
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.rewriting import register_measurable_ir
 
 
+@register_measurable_ir("arithmetic")
 @node_rewriter([Sum])
 def sum_of_normals(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     [base_var] = node.inputs
@@ -71,11 +72,3 @@ def sum_of_normals(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] |
 
     _, sum_rv = latent_op(mu_sum, sigma_sum, rng=rng, size=None, return_next_rng=True)
     return [sum_rv]
-
-
-measurable_ir_rewrites_db.register(
-    "sum_of_normals",
-    sum_of_normals,
-    "basic",
-    "arithmetic",
-)
