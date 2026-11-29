@@ -33,7 +33,6 @@
 #   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 #   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 #   SOFTWARE.
-import typing
 
 import numpy as np
 
@@ -54,7 +53,7 @@ from pytensor.tensor.reshape import JoinDims, SplitDims, join_dims, split_dims
 from pytensor.tensor.rewriting.basic import elemwise_of
 
 from pymc.logprob.abstract import (
-    LogprobQuery,
+    AbstractLogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
     ValuedRV,
@@ -64,12 +63,10 @@ from pymc.logprob.abstract import (
     _logcdf_helper,
     _logprob,
     _logprob_helper,
-    logprob_query,
     promised_valued_rv,
 )
 from pymc.logprob.censoring import MeasurableRound
 from pymc.logprob.rewriting import (
-    assume_valued_outputs,
     early_measurable_ir_rewrites_db,
     measurable_ir_rewrites_db,
     remove_promised_valued_rvs,
@@ -184,7 +181,6 @@ def find_measurable_stacks(fgraph, node) -> list[TensorVariable] | None:
     if not has_measurable:
         return None
     base_vars = new_base_vars
-    base_vars = assume_valued_outputs(base_vars)
     if not all(var.owner and isinstance(var.owner.op, MeasurableOp) for var in base_vars):
         return None
 
@@ -205,23 +201,7 @@ def find_measurable_stacks(fgraph, node) -> list[TensorVariable] | None:
     return [measurable_stack]
 
 
-class MeasurableSplit(MeasurableOp, Split):
-    """A placeholder used to specify a log-likelihood for a split sub-graph."""
-
-
-@node_rewriter([Split])
-def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
-    if isinstance(node.op, MeasurableOp):
-        return None
-
-    x, splits = node.inputs
-    if not filter_measurable_variables([x]):
-        return None
-
-    return MeasurableSplit(node.op.len_splits, node.op.axis).make_node(x, splits).outputs
-
-
-@node_rewriter([LogprobQuery])
+@node_rewriter([AbstractLogprobQuery])
 def measurable_split(fgraph, node):
     expr, value = node.inputs
     match expr.owner_op_and_inputs:
@@ -230,63 +210,26 @@ def measurable_split(fgraph, node):
         case _:
             return None
 
-    split_node = expr.owner
-    ys = split_node.outputs
-
-    clients = fgraph.clients
     client_queries = []
-    for y in ys:
-        y_clients = clients.get(y, ())
-        if len(y_clients) != 2:
-            return None  # FIXME
+    for split_output in expr.owner.outputs:
+        queries = [
+            client
+            for client, idx in fgraph.clients[split_output]
+            if idx == 0 and type(client.op) is type(node.op)
+        ]
+        if len(queries) != 1:
+            return None
+        client_queries.extend(queries)
 
-        for y_client, idx in y_clients:
-            if idx == 0 and isinstance(y_client.op, LogprobQuery):
-                break  # Should check the other input is not a LogProbQuery as well
-        else:  # no-break
-            return None  # Did not find the one expected LogProbQuery
-        client_queries.append(y_client)
-
-    joined_values = pt.join(0, *(client.inputs[1] for client in client_queries))
-    joined_query = logprob_query(x, joined_values)
-    split_queries = pt.split(joined_query, splits_size=splits_size, axis=axis)
+    joined_values = pt.join(axis, *(client.inputs[1] for client in client_queries))
+    joined_query = node.op(x, joined_values)
+    split_queries = pt.split(
+        joined_query, splits_size, n_splits=expr.owner.op.len_splits, axis=axis
+    )
     return {
         client_query.outputs[0]: split_query
         for client_query, split_query in zip(client_queries, split_queries)
     }
-
-
-@_logprob.register(MeasurableSplit)
-def logprob_split(op: MeasurableSplit, values, x, splits, **kwargs):
-    """Compute the log-likelihood graph for a `MeasurableSplit`."""
-    if len(values) != op.len_splits:
-        # TODO: Don't rewrite the split in the first place if not all parts are linked to value variables
-        # This also allows handling some cases where not all splits are used
-        raise ValueError("Split logp requires the number of values to match the number of splits")
-
-    axis = op.axis
-
-    # Reverse the effects of split on the value variable
-    join_value = pt.join(axis, *values)
-
-    join_logp = _logprob_helper(x, join_value)
-
-    reduced_dims = join_value.ndim - join_logp.ndim
-
-    if reduced_dims and axis >= join_logp.ndim:
-        # If the axis is over a dimension that was reduced in the logp (multivariate logp),
-        # We cannot split it into distinct entries. The mapping between values-densities breaks.
-        # We return the weighted logp by the split sizes. This is a good solution as any?
-        split_weights = splits / pt.sum(splits)
-        return [join_logp * split_weights[i] for i in range(typing.cast(int, op.len_splits))]
-
-    # Otherwise we can split the logp as if the split were over batched dimensions
-    return pt.split(
-        join_logp,
-        splits_size=splits,
-        n_splits=op.len_splits,
-        axis=axis,
-    )
 
 
 class MeasurableDimShuffle(MeasurableOp, DimShuffle):

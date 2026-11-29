@@ -327,15 +327,34 @@ class PromisedValuedRV(Op):
 promised_valued_rv = PromisedValuedRV()
 
 
-class LogprobQuery(Op):
-    """Op that represents a logprob query of an expression evaluated at a value"""
+class AbstractLogprobQuery(Op):
+    """A probability query on an expression and a value."""
 
     def make_node(self, expr, value):
-        logprob_var = expr.type()  # FIXME
+        logprob_var = expr.type()  # FIXME: Infer the query result type.
         return Apply(self, [expr, value], [logprob_var])
 
     def perform(self, node, inputs, output_storage):
-        raise NotImplementedError("LogProbQuery should not be present in the final graph!")
+        raise NotImplementedError("Probability queries must be resolved before evaluation")
+
+
+class LogprobQuery(AbstractLogprobQuery):
+    pass
+
+
+class LogCDFQuery(AbstractLogprobQuery):
+    pass
+
+
+class LogCCDFQuery(AbstractLogprobQuery):
+    pass
+
+
+class ICDFQuery(AbstractLogprobQuery):
+    pass
 
 
 logprob_query = LogprobQuery()
+logcdf_query = LogCDFQuery()
+logccdf_query = LogCCDFQuery()
+icdf_query = ICDFQuery()

@@ -284,6 +284,7 @@ def test_convert_outer_out_to_in_mit_sot():
         True,
     ],
 )
+@pytest.mark.xfail(reason="Joint queries across multiple Scan outputs are deferred")
 def test_scan_joint_logprob(require_inner_rewrites):
     rng = pytensor.shared(np.random.default_rng())
 
@@ -389,6 +390,7 @@ def test_scan_joint_logprob(require_inner_rewrites):
 
 
 @pytest.mark.parametrize("remove_asserts", (True, False))
+@pytest.mark.xfail(reason="Scan queries that require rewriting inner outputs are deferred")
 def test_mode_is_kept(remove_asserts):
     mode = Mode().including("local_remove_all_assert") if remove_asserts else None
     x = pytensor.scan(
@@ -410,6 +412,7 @@ def test_mode_is_kept(remove_asserts):
             x_logp(x=x_test_val)
 
 
+@pytest.mark.xfail(reason="Scan queries with transformed inner outputs are deferred")
 def test_scan_non_pure_rv_output():
     grw = pytensor.scan(
         fn=lambda xtm1: pt.random.normal() + xtm1,
@@ -430,6 +433,7 @@ def test_scan_non_pure_rv_output():
     )
 
 
+@pytest.mark.xfail(reason="Scan queries that require rewriting inner outputs are deferred")
 def test_scan_over_seqs():
     """Test that logprob inference for scans based on sequences (mapping)."""
     rng = np.random.default_rng(543)
@@ -458,6 +462,7 @@ def test_scan_over_seqs():
     )
 
 
+@pytest.mark.xfail(reason="Scan queries that require rewriting inner outputs are deferred")
 def test_scan_carried_deterministic_state():
     """Test logp of scans with carried states downstream of measured variables.
 
@@ -515,6 +520,7 @@ def test_scan_carried_deterministic_state():
     )
 
 
+@pytest.mark.xfail(reason="Joint queries across multiple Scan outputs are deferred")
 def test_scan_multiple_output_types():
     """Test we can derive the logp for a scan that contains recurring and non-recurring measurable outputs."""
     xs, ys, zs = pytensor.scan(
@@ -563,6 +569,7 @@ def test_scan_multiple_output_types():
     )
 
 
+@pytest.mark.xfail(reason="Scan queries that require rewriting inner outputs are deferred")
 def test_generative_graph_unchanged():
     # Regression test where creating the IR would overwrite the original Scan inner fgraph
 

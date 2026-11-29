@@ -42,26 +42,24 @@ from typing import TypeAlias
 import numpy as np
 import pytensor.tensor as pt
 
-from pytensor.graph.basic import (
-    Constant,
-    Variable,
-)
-from pytensor.graph.rewriting.basic import GraphRewriter, NodeRewriter
-from pytensor.graph.traversal import ancestors, walk
+from pytensor.graph.basic import Variable, clone_node_and_cache
+from pytensor.graph.rewriting.basic import GraphRewriter
+from pytensor.graph.traversal import toposort, walk
 
 from pymc.logprob.abstract import (
     MeasurableOp,
     _icdf_helper,
     _logccdf_helper,
     _logcdf_helper,
-    _logprob,
     _logprob_helper,
+    icdf_query,
+    logccdf_query,
+    logcdf_query,
+    logprob_query,
 )
-from pymc.logprob.rewriting import cleanup_ir, construct_ir_fgraph
-from pymc.logprob.transform_value import TransformValuesRewrite
+from pymc.logprob.rewriting import rewrite_logprob_queries
 from pymc.logprob.transforms import Transform
-from pymc.logprob.utils import get_related_valued_nodes
-from pymc.pytensorf import expand_inner_graph, replace_vars_in_graphs
+from pymc.pytensorf import expand_inner_graph
 
 TensorLike: TypeAlias = Variable | float | np.ndarray
 
@@ -193,11 +191,7 @@ def logp(rv: Variable, value: Variable | TensorLike, warn_rvs=True, **kwargs) ->
     try:
         return _logprob_helper(rv, value, **kwargs)
     except NotImplementedError:
-        fgraph = construct_ir_fgraph({rv: value})
-        [ir_valued_var] = fgraph.outputs
-        [ir_rv, ir_value] = ir_valued_var.owner.inputs
-        expr = _logprob_helper(ir_rv, ir_value, **kwargs)
-        [expr] = cleanup_ir([expr])
+        [expr] = rewrite_logprob_queries([logprob_query(rv, value)], {rv: value}, **kwargs)
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
         return expr
@@ -294,11 +288,7 @@ def logcdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variabl
         return _logcdf_helper(rv, value)
     except NotImplementedError:
         # Try to rewrite rv
-        fgraph = construct_ir_fgraph({rv: value})
-        [ir_valued_rv] = fgraph.outputs
-        [ir_rv, ir_value] = ir_valued_rv.owner.inputs
-        expr = _logcdf_helper(ir_rv, ir_value)
-        [expr] = cleanup_ir([expr])
+        [expr] = rewrite_logprob_queries([logcdf_query(rv, value)], {rv: value})
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
         return expr
@@ -359,11 +349,7 @@ def logccdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variab
         return _logccdf_helper(rv, value)
     except NotImplementedError:
         # Try to rewrite rv
-        fgraph = construct_ir_fgraph({rv: value})
-        [ir_valued_rv] = fgraph.outputs
-        [ir_rv, ir_value] = ir_valued_rv.owner.inputs
-        expr = _logccdf_helper(ir_rv, ir_value)
-        [expr] = cleanup_ir([expr])
+        [expr] = rewrite_logprob_queries([logccdf_query(rv, value)], {rv: value})
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
         return expr
@@ -442,11 +428,7 @@ def icdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variable:
         return _icdf_helper(rv, value)
     except NotImplementedError:
         # Try to rewrite rv
-        fgraph = construct_ir_fgraph({rv: value})
-        [ir_valued_rv] = fgraph.outputs
-        [ir_rv, ir_value] = ir_valued_rv.owner.inputs
-        expr = _icdf_helper(ir_rv, ir_value)
-        [expr] = cleanup_ir([expr])
+        [expr] = rewrite_logprob_queries([icdf_query(rv, value)], {rv: value})
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
         return expr
@@ -456,7 +438,6 @@ def conditional_logp(
     rv_values: dict[Variable, Variable],
     warn_rvs=True,
     ir_rewriter: GraphRewriter | None = None,
-    extra_rewrites: GraphRewriter | NodeRewriter | None = None,
     **kwargs,
 ) -> dict[Variable, Variable]:
     r"""Create a map between variables and conditional logps such that the sum is their joint logp.
@@ -508,9 +489,6 @@ def conditional_logp(
         `rv_values`.
     ir_rewriter
         Rewriter that produces the intermediate representation of Measurable Variables.
-    extra_rewrites
-        Extra rewrites to be applied (e.g. reparameterizations, transforms,
-        etc.)
 
     Returns
     -------
@@ -519,93 +497,11 @@ def conditional_logp(
         from the respective `RandomVariable`.
 
     """
-    fgraph = construct_ir_fgraph(rv_values, ir_rewriter=ir_rewriter)
-
-    values = rv_values.values()
-    logprob_exprs = fgraph.outputs[len(values) :]
-    return dict(zip(values, logprob_exprs, strict=True))
-
-    # Walk the graph from its inputs to its outputs and construct the
-    # log-probability
-    replacements = {}
-
-    # To avoid cloning the value variables (or ancestors of value variables),
-    # we map them to themselves in the `replacements` `dict`
-    # (i.e. entries already existing in `replacements` aren't cloned)
-    replacements.update(
-        {v: v for v in ancestors(rv_values.values()) if not isinstance(v, Constant)}
-    )
-
-    # Walk the graph from its inputs to its outputs and construct the
-    # log-probability
-    values_to_logprobs = {}
-    original_values = tuple(rv_values.values())
-
-    # TODO: This seems too convoluted, can we just replace all RVs by their values,
-    #  except for the fgraph outputs (for which we want to call _logprob on)?
-    for node in fgraph.toposort():
-        if not isinstance(node.op, MeasurableOp):
-            continue
-
-        valued_nodes = get_related_valued_nodes(fgraph, node)
-
-        if not valued_nodes:
-            continue
-
-        node_rvs = [valued_var.inputs[0] for valued_var in valued_nodes]
-        node_values = [valued_var.inputs[1] for valued_var in valued_nodes]
-        node_output_idxs = [
-            fgraph.outputs.index(valued_var.outputs[0]) for valued_var in valued_nodes
-        ]
-
-        # Replace `RandomVariable`s in the inputs with value variables.
-        # Also, store the results in the `replacements` map for the nodes that follow.
-        for node_rv, node_value in zip(node_rvs, node_values):
-            replacements[node_rv] = node_value
-
-        remapped_vars = replace_vars_in_graphs(
-            graphs=node_values + list(node.inputs),
-            replacements=replacements,
-        )
-        node_values = remapped_vars[: len(node_values)]
-        node_inputs = remapped_vars[len(node_values) :]
-
-        node_logprobs = _logprob(
-            node.op,
-            node_values,
-            *node_inputs,
-            **kwargs,
-        )
-
-        if not isinstance(node_logprobs, list | tuple):
-            node_logprobs = [node_logprobs]
-
-        for node_output_idx, node_value, node_logprob in zip(
-            node_output_idxs, node_values, node_logprobs
-        ):
-            original_value = original_values[node_output_idx]
-
-            if original_value.name:
-                node_logprob.name = f"{original_value.name}_logprob"
-
-            if original_value in values_to_logprobs:
-                raise ValueError(
-                    f"More than one logprob term was assigned to the value var {original_value}"
-                )
-
-            values_to_logprobs[original_value] = node_logprob
-
-    missing_value_terms = set(original_values) - set(values_to_logprobs)
-    if missing_value_terms:
-        raise RuntimeError(
-            f"The logprob terms of the following value variables could not be derived: {missing_value_terms}"
-        )
-
-    # Ensure same order as input
-    logprobs = cleanup_ir(tuple(values_to_logprobs[v] for v in original_values))
+    queries = [logprob_query(rv, value) for rv, value in rv_values.items()]
+    logprob_expressions = rewrite_logprob_queries(queries, rv_values, ir_rewriter, **kwargs)
 
     if warn_rvs:
-        rvs_in_logp_expressions = _find_unallowed_rvs_in_graph(logprobs)
+        rvs_in_logp_expressions = _find_unallowed_rvs_in_graph(logprob_expressions)
         if rvs_in_logp_expressions:
             warnings.warn(
                 f"Random variables detected in the logp graph: {rvs_in_logp_expressions}.\n"
@@ -613,56 +509,85 @@ def conditional_logp(
                 UserWarning,
             )
 
-    return dict(zip(original_values, logprobs))
+    return dict(zip(rv_values.values(), logprob_expressions))
 
 
 def transformed_conditional_logp(
     rvs: Sequence[Variable],
     *,
     rvs_to_values: dict[Variable, Variable],
-    rvs_to_transforms: dict[Variable, Transform],
+    rvs_to_transforms: dict[Variable, Transform | None],
     jacobian: bool = True,
-    **kwargs,
 ) -> list[Variable]:
-    """Thin wrapper around conditional_logprob, which creates a value transform rewrite.
-
-    This helper will only return the subset of logprob terms corresponding to `rvs`.
-    All rvs_to_values and rvs_to_transforms mappings are required.
-    """
-    transform_rewrite = None
-    values_to_transforms = {
-        rvs_to_values[rv]: transform
-        for rv, transform in rvs_to_transforms.items()
-        if transform is not None
+    """Derive the requested logps at constrained values and apply value transforms."""
+    transforms = {
+        rv: transform
+        for rv in rvs_to_values
+        if (transform := rvs_to_transforms.get(rv)) is not None
     }
-    if values_to_transforms:
-        # There seems to be an incorrect type hint in TransformValuesRewrite
-        transform_rewrite = TransformValuesRewrite(values_to_transforms)  # type: ignore[arg-type]
+    constrained_values = rvs_to_values
+    jacobians = {}
+    if transforms:
+        requested = set(rvs)
+        # Rebuild the shared parameter graph once, so each transform sees the
+        # actual constrained expressions of the RVs it depends on.
+        memo = {rv: value for rv, value in rvs_to_values.items() if rv not in transforms}
+        for node in toposort(transforms, blockers=memo):
+            inputs = [memo.setdefault(inp, inp) for inp in node.inputs]
+            for rv in node.outputs:
+                if rv in transforms:
+                    transform = transforms[rv]
+                    value = rvs_to_values[rv]
+                    memo[rv] = transform.backward(value, *inputs)
+                    if rv in requested:
+                        jacobians[rv] = transform.log_jac_det(value, *inputs)
+            clone_node_and_cache(node, memo, strict=False)
 
-    kwargs.setdefault("warn_rvs", False)
-    temp_logp_terms = conditional_logp(
-        rvs_to_values,
-        extra_rewrites=transform_rewrite,
-        use_jacobian=jacobian,
-        **kwargs,
-    )
+        constrained_values = {rv: memo[rv] for rv in rvs_to_values}
 
-    # The function returns the logp for every single value term we provided to it.
-    # This includes the extra values we plugged in above, so we filter those we
-    # actually wanted in the same order they were given in.
-    logp_terms = {}
-    for rv in rvs:
-        value_var = rvs_to_values[rv]
-        logp_terms[value_var] = temp_logp_terms[value_var]
+    queries = [logprob_query(rv, constrained_values[rv]) for rv in rvs]
+    logps = rewrite_logprob_queries(queries, constrained_values)
 
-    logp_terms_list = list(logp_terms.values())
+    for i, rv in enumerate(rvs):
+        if (log_jac_det := jacobians.get(rv)) is not None:
+            logp = logps[i]
+            if log_jac_det.ndim < logp.ndim:
+                # A multivariate value transform couples the trailing logp dimensions.
+                logp = logp.sum(axis=tuple(range(log_jac_det.ndim, logp.ndim)))
+            elif log_jac_det.ndim > logp.ndim:
+                raise NotImplementedError(
+                    f"Univariate transform {rvs_to_transforms[rv]} cannot be applied to "
+                    f"multivariate {rv.owner.op}"
+                )
 
-    rvs_in_logp_expressions = _find_unallowed_rvs_in_graph(logp_terms_list)
+            logp_bcast = logp.type.broadcastable
+            jac_bcast = log_jac_det.type.broadcastable
+            if logp_bcast != jac_bcast:
+                axes = [
+                    i
+                    for i, flags in enumerate(zip(logp_bcast, jac_bcast, strict=True))
+                    if any(flags)
+                ]
+                try:
+                    logp = pt.specify_broadcastable(logp, *axes)
+                    log_jac_det = pt.specify_broadcastable(log_jac_det, *axes)
+                except ValueError as err:
+                    raise ValueError(
+                        f"The logp of {rv.owner.op} and log_jac_det of {rvs_to_transforms[rv]} "
+                        "are not allowed to broadcast together."
+                    ) from err
+
+            if jacobian:
+                if name := rvs_to_values[rv].name:
+                    log_jac_det = log_jac_det.copy(name=f"{name}_jacobian")
+                logp = logp + log_jac_det
+            logps[i] = logp
+
+    rvs_in_logp_expressions = _find_unallowed_rvs_in_graph(logps)
     if rvs_in_logp_expressions:
         raise ValueError(
             f"Random variables detected in the logp graph: {rvs_in_logp_expressions}.\n"
-            "This can happen when mixing variables from different models, "
-            "or when CustomDist logp or Interval transform functions reference nonlocal variables."
+            "This can happen when DensityDist logp or Interval transform functions reference nonlocal variables."
         )
 
-    return logp_terms_list
+    return logps

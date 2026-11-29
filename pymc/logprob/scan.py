@@ -41,7 +41,6 @@ from typing import cast
 import numpy as np
 import pytensor.tensor as pt
 
-from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import node_rewriter
 from pytensor.scan.op import Scan
 from pytensor.scan.rewriting import scan_eqopt1, scan_eqopt2
@@ -54,13 +53,10 @@ from pytensor.tensor.variable import TensorVariable
 from pymc.logprob.abstract import MeasurableOp, _logprob
 from pymc.logprob.basic import conditional_logp
 from pymc.logprob.rewriting import (
-    construct_ir_fgraph,
     logprob_rewrites_db,
     measurable_ir_rewrites_db,
-    remove_valued_rvs,
 )
 from pymc.logprob.utils import get_related_valued_nodes, replace_rvs_by_values
-from pymc.pytensorf import toposort_replace
 
 
 class MeasurableScan(MeasurableOp, Scan):
@@ -453,26 +449,9 @@ def find_measurable_scans(fgraph, node):
     inner_outs = clone_fgraph.outputs
     mapping = node.op.get_oinp_iinp_iout_oout_mappings()["inner_out_from_outer_out"]
     inner_rvs = [inner_outs[mapping[idx][-1]] for idx in valued_output_idxs]
-    inner_fgraph = construct_ir_fgraph({rv: rv.type() for rv in inner_rvs})
-    remove_valued_rvs(inner_fgraph)
-    inner_rvs = list(inner_fgraph.outputs)
-    if not all(isinstance(new_out.owner.op, MeasurableOp) for new_out in inner_rvs):
+    if not all(isinstance(rv.owner_op, MeasurableOp) for rv in inner_rvs):
         return None
 
-    # Create MeasurableScan with new inner outs
-    # We must also replace any lingering references to the old RVs by the new measurable RVS
-    # For example if we had measurable out1 = exp(normal()) and out2 = out1 - x
-    # We need to replace references of original out1 by the new MeasurableExp(normal())
-    inner_rvs_replacements = []
-    for idx, new_inner_rv in zip(valued_output_idxs, inner_rvs, strict=True):
-        old_inner_rv = inner_outs[idx]
-        inner_outs[idx] = new_inner_rv
-        inner_rvs_replacements.append((old_inner_rv, new_inner_rv))
-    temp_fgraph = FunctionGraph(
-        outputs=inner_outs + [a for a, _ in inner_rvs_replacements],
-        clone=False,
-    )
-    toposort_replace(temp_fgraph, inner_rvs_replacements)
     op = MeasurableScan(inner_inps, inner_outs, node.op.info, mode=copy(node.op.mode))
     new_outs = op.make_node(*node.inputs).outputs
 

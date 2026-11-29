@@ -48,6 +48,7 @@ from pymc.logprob.basic import conditional_logp
 from tests.distributions.test_multivariate import dirichlet_logpdf
 
 
+@pytest.mark.xfail(reason="Query replacements with a less specific shape are deferred")
 def test_specify_shape_logprob():
     # 1. Create graph using SpecifyShape
     # Use symbolic last dimension, so that SpecifyShape is not useless

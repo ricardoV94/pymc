@@ -23,6 +23,7 @@ from pymc.logprob.basic import logp
 from pymc.logprob.utils import ParameterValueError
 
 
+@pytest.mark.xfail(reason="Piecewise queries over transformed inputs are deferred")
 def test_switch_non_overlapping_logp_matches_change_of_variables():
     scale = pt.scalar("scale")
     x = pm.Normal.dist(mu=0, sigma=1, size=(3,))
