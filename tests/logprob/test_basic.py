@@ -391,14 +391,7 @@ def test_probability_inference_fails(func, func_name):
 @pytest.mark.parametrize(
     "func, scipy_func, test_value",
     [
-        pytest.param(
-            logp,
-            "logpdf",
-            5.0,
-            marks=pytest.mark.xfail(
-                reason="RV warning behavior outside the transform support is deferred"
-            ),
-        ),
+        (logp, "logpdf", 5.0),
         (logcdf, "logcdf", 5.0),
         (icdf, "ppf", 0.7),
     ],

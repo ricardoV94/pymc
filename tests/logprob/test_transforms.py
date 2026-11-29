@@ -752,7 +752,6 @@ def test_base_exponent_non_measurable():
 
 @pytest.mark.parametrize("shift", [1.5, np.array([-0.5, 1, 0.3])])
 @pytest.mark.parametrize("scale", [2.0, np.array([1.5, 3.3, 1.0])])
-@pytest.mark.xfail(reason="Rank-dependent Jacobians for density queries are deferred")
 def test_multivariate_rv_transform(shift, scale):
     mu = np.array([0, 0.9, -2.1])
     cov = np.array([[1, 0, 0.9], [0, 1, 0], [0.9, 0, 1]])

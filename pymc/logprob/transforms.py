@@ -128,9 +128,8 @@ from pymc.logprob.abstract import (
     _logcdf,
     _logcdf_helper,
     get_support_axes,
-    logprob_query,
 )
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
 from pymc.logprob.utils import (
     CheckParameterValue,
     check_potential_measurability,
@@ -527,12 +526,20 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
         transform = _ELEMWISE_TRANSFORMS[type(scalar_op)]()
 
     supp_axes = get_support_axes(measurable_input)
+    if supp_axes is None:
+        return None
+    if supp_axes and (
+        isinstance(transform, AbsTransform | CoshTransform)
+        or (isinstance(transform, PowerTransform) and transform.power % 2 == 0)
+    ):
+        return None
+
     transform_op = MeasurableTransform(
         scalar_op=scalar_op,
         transform=transform,
         measurable_input_idx=measurable_input_idx,
         supp_axes=supp_axes,
-        measure_rank=None if supp_axes is None else measurable_output.ndim - len(supp_axes),
+        measure_rank=measurable_output.ndim - len(supp_axes),
     )
     transform_out = transform_op.make_node(*transform_inputs).default_output()
     return [transform_out]
@@ -551,15 +558,11 @@ def measurable_transform_query(fgraph, node):
     is_negated = find_negated_var(expr) is not None
     backward = -value if is_negated else transform.backward(value, *params)
 
-    [query] = node.outputs
     if isinstance(op.scalar_op, Add) or is_negated:
-        replacement = logprob_query(x, backward)
-        return [replacement] if query.type.is_super(replacement.type) else None
+        return [LogprobQuery.for_factor(x, backward, op.supp_axes)]
 
     branches = backward if isinstance(backward, tuple) else (backward,)
-    logps = [logprob_query(x, branch) for branch in branches]
-    if any(not isinstance(logp, TensorVariable) for logp in logps):
-        return None
+    logps = [LogprobQuery.for_factor(x, branch, op.supp_axes) for branch in branches]
     logp = logps[0] if len(logps) == 1 else pt.logaddexp(*logps)
 
     log_jac_det = transform.log_jac_det(value, *params)
@@ -567,8 +570,11 @@ def measurable_transform_query(fgraph, node):
     if isinstance(op.scalar_op, Exp):
         valid = valid & (value > 0)
 
-    replacement = pt.switch(valid, logp + log_jac_det, -np.inf)
-    return [replacement] if query.type.is_super(replacement.type) else None
+    if op.supp_axes:
+        log_jac_det = log_jac_det.sum(axis=op.supp_axes)
+        valid = valid.all(axis=op.supp_axes)
+
+    return [pt.switch(valid, logp + log_jac_det, -np.inf)]
 
 
 measurable_ir_rewrites_db.register(
@@ -638,7 +644,7 @@ measurable_ir_rewrites_db.register(
     "transform",
 )
 
-measurable_ir_rewrites_db.register(
+logprob_query_rewrites_db.register(
     "measurable_transform_query",
     measurable_transform_query,
     "basic",

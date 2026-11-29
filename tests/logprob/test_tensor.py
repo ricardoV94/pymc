@@ -404,20 +404,7 @@ def test_join_mixed_ndim_supp():
     ],
 )
 @pytest.mark.parametrize("multivariate", (False, True))
-def test_measurable_dimshuffle(ds_order, multivariate, request):
-    if multivariate or ds_order in {
-        (0, 2, 1),
-        (2, 1, 0),
-        (1, 2, 0),
-        (2, 0),
-        (2, 1, "x", 0),
-        (2, "x", 0),
-    }:
-        request.node.add_marker(
-            pytest.mark.xfail(
-                reason="Dimshuffle queries on transformed or multivariate inputs are deferred"
-            )
-        )
+def test_measurable_dimshuffle(ds_order, multivariate):
     if multivariate:
         base_rv = pt.random.dirichlet([1, 2, 3], size=(2, 1))
     else:
@@ -520,7 +507,6 @@ class TestMeasurableSplit:
             st.norm.logpdf(x_parts_test[2], mu, sigma[3:]),
         )
 
-    @pytest.mark.xfail(reason="Splitting a query whose result has lower rank is deferred")
     def test_multivariate(self):
         @np.vectorize(signature=("(n),(n)->()"))
         def scipy_dirichlet_logpdf(x, alpha):

@@ -159,9 +159,7 @@ def find_measurable_xtensor_from_tensor(fgraph, node) -> list[XTensorVariable] |
     xs = filter_measurable_variables(node.inputs)
 
     if not xs:
-        # Check if we have a transposition instead
-        # The rewrite that introduces measurable tranpsoses refuses to apply to multivariate RVs
-        # So we have a chance of inferring the core dims!
+        # Check if we have a transposition that has yet to be rewritten.
         [ds] = node.inputs
         ds_node = ds.owner
         if not (
@@ -177,9 +175,15 @@ def find_measurable_xtensor_from_tensor(fgraph, node) -> list[XTensorVariable] |
         ):
             return None
 
-        measurable_x = MeasurableDimShuffle(**ds_node.op._props_dict())(x)  # type: ignore[attr-defined]
-
         ndim_supp = x.owner.op.ndim_supp
+        if ndim_supp is None:
+            return None
+        measurable_x = MeasurableDimShuffle(
+            input_ndim=ds_node.op.input_ndim,
+            new_order=ds_node.op.new_order,
+            input_supp_axes=tuple(range(x.ndim - ndim_supp, x.ndim)),
+        )(x)
+
         if ndim_supp:
             inverse_transpose = np.argsort(ds_node.op.shuffle)
             dims = node.op.dims
@@ -190,8 +194,7 @@ def find_measurable_xtensor_from_tensor(fgraph, node) -> list[XTensorVariable] |
 
         new_out = MeasurableXTensorFromTensor(dims=node.op.dims, core_dims=core_dims)(measurable_x)
     else:
-        # If this happens we know there's no measurable transpose in between and we can
-        # safely infer the core_dims positionally when the inner logp is returned
+        # Infer the core dims positionally from the inner logp.
         new_out = MeasurableXTensorFromTensor(dims=node.op.dims, core_dims=None)(*node.inputs)
     return [cast(XTensorVariable, new_out)]
 

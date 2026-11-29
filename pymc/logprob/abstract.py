@@ -47,6 +47,8 @@ from pytensor.tensor import TensorVariable, log1mexp
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.random.op import RandomVariable
+from pytensor.tensor.type import TensorType
+from pytensor.tensor.utils import broadcast_static_dim_lengths
 
 
 @singledispatch
@@ -390,6 +392,17 @@ class LogprobQuery(AbstractLogprobQuery):
     def make_node(self, expr, value):
         result_type = unknown_logprob_type if self.result_type is None else self.result_type
         return Apply(self, [expr, value], [result_type()])
+
+    @classmethod
+    def for_factor(cls, expr, value, supp_axes):
+        """Make a concrete query from a known support layout."""
+        dims = zip(expr.type.shape, value.type.shape, strict=True)
+        shape = tuple(
+            broadcast_static_dim_lengths(lengths)
+            for axis, lengths in enumerate(dims)
+            if axis not in supp_axes
+        )
+        return cls(TensorType("float64", shape=shape))(expr, value)
 
 
 class LogCDFQuery(AbstractLogprobQuery):

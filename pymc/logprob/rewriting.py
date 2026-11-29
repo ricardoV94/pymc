@@ -64,6 +64,7 @@ from pytensor.tensor.subtensor import (
     IncSubtensor,
     Subtensor,
 )
+from pytensor.tensor.type import TensorType
 
 from pymc.logprob.abstract import (
     AbstractLogprobQuery,
@@ -225,6 +226,10 @@ logprob_rewrites_db.register(
     position=4,
 )
 
+logprob_query_rewrites_db = EquilibriumDB()
+logprob_rewrites_db.register("logprob_queries", logprob_query_rewrites_db, "basic", position=4.5)
+
+
 # Rewrites that materialize queries and remove IR Ops
 final_ir_rewrites_db = LocalGroupDB()
 final_ir_rewrites_db.name = "final_ir_rewrites_db"
@@ -259,7 +264,11 @@ def materialize_rv_queries(fgraph, node):
         return None
 
     [query] = node.outputs
-    if not isinstance(result, Variable) or not query.type.is_super(result.type):
+    if isinstance(result, tuple | list):
+        return None
+    if isinstance(node.op, LogprobQuery) and isinstance(query.type, TensorType):
+        result = query.type.filter_variable(result.astype(query.dtype))
+    elif not query.type.is_super(result.type):
         return None
 
     replacements = {query: result}

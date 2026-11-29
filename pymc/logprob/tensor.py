@@ -44,7 +44,7 @@ from pytensor.graph.rewriting.basic import node_rewriter
 from pytensor.scalar.basic import Cast
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.basic import Alloc, Join, MakeVector, ScalarFromTensor, Split
-from pytensor.tensor.elemwise import DimShuffle, Elemwise
+from pytensor.tensor.elemwise import DimShuffle
 from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.random.rewriting import (
     local_dimshuffle_rv_lift,
@@ -54,6 +54,7 @@ from pytensor.tensor.rewriting.basic import elemwise_of
 
 from pymc.logprob.abstract import (
     AbstractLogprobQuery,
+    LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
     ValuedRV,
@@ -69,6 +70,7 @@ from pymc.logprob.abstract import (
 from pymc.logprob.censoring import MeasurableRound
 from pymc.logprob.rewriting import (
     early_measurable_ir_rewrites_db,
+    logprob_query_rewrites_db,
     measurable_ir_rewrites_db,
     remove_promised_valued_rvs,
 )
@@ -226,11 +228,13 @@ def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
 
     supp_axes = get_support_axes(x)
     axis = node.op.axis
-    if supp_axes is None or axis in supp_axes:
+    if supp_axes is None:
         return None
 
     measure_rank = x.ndim - len(supp_axes)
-    logprob_axis = axis - sum(supp_axis < axis for supp_axis in supp_axes)
+    logprob_axis = (
+        None if axis in supp_axes else axis - sum(supp_axis < axis for supp_axis in supp_axes)
+    )
     return (
         MeasurableSplit(node.op.len_splits, axis, supp_axes, measure_rank, logprob_axis)
         .make_node(x, splits)
@@ -240,9 +244,11 @@ def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
 
 @node_rewriter([AbstractLogprobQuery])
 def measurable_split(fgraph, node):
-    expr, value = node.inputs
+    expr, _ = node.inputs
     match expr.owner_op_and_inputs:
-        case MeasurableSplit(axis=axis, logprob_axis=logprob_axis), x, splits_size:
+        case MeasurableSplit(supp_axes=()) as op, x, splits_size:
+            pass
+        case MeasurableSplit() as op, x, splits_size if isinstance(node.op, LogprobQuery):
             pass
         case _:
             return None
@@ -258,13 +264,24 @@ def measurable_split(fgraph, node):
             return None
         client_queries.extend(queries)
 
-    joined_values = pt.join(axis, *(client.inputs[1] for client in client_queries))
-    joined_query = node.op(x, joined_values)
-    if not isinstance(joined_query, TensorVariable):
-        return None
-    split_queries = pt.split(
-        joined_query, splits_size, n_splits=expr.owner.op.len_splits, axis=logprob_axis
-    )
+    joined_values = pt.join(op.axis, *(client.inputs[1] for client in client_queries))
+    if isinstance(node.op, LogprobQuery):
+        joined_query = LogprobQuery.for_factor(x, joined_values, op.supp_axes)
+    else:
+        joined_query = node.op(x, joined_values)
+
+    if op.logprob_axis is None:
+        # A complete support-axis split contributes one joint factor. Assign
+        # each value a share so summing the factors gives the joint logp.
+        weights = splits_size / splits_size.sum()
+        split_queries = [joined_query * weights[i] for i in range(len(client_queries))]
+    else:
+        split_queries = pt.split(
+            joined_query,
+            splits_size,
+            n_splits=op.len_splits,
+            axis=op.logprob_axis,
+        )
     return {
         client_query.outputs[0]: split_query
         for client_query, split_query in zip(client_queries, split_queries)
@@ -274,39 +291,42 @@ def measurable_split(fgraph, node):
 class MeasurableDimShuffle(MeasurableOp, DimShuffle):
     """A placeholder used to specify a log-likelihood for a dimshuffle sub-graph."""
 
+    __props__ = (*DimShuffle.__props__, "input_supp_axes")
+
+    def __init__(self, *, input_ndim, new_order, input_supp_axes):
+        super().__init__(input_ndim=input_ndim, new_order=new_order)
+        self.input_supp_axes = input_supp_axes
+        self.supp_axes = tuple(
+            i for i, axis in enumerate(self.new_order) if axis in input_supp_axes
+        )
+        self.value_order = tuple(
+            self.new_order.index(axis) if axis in self.new_order else "x"
+            for axis in range(input_ndim)
+        )
+        batch_axes = tuple(axis for axis in range(input_ndim) if axis not in input_supp_axes)
+        self.factor_order = tuple(
+            "x" if axis == "x" else batch_axes.index(axis)
+            for axis in self.new_order
+            if axis not in input_supp_axes
+        )
+        self.measure_rank = len(self.factor_order)
+
     def __str__(self):
         return f"Measurable{super().__str__()}"
 
 
-@_logprob.register(MeasurableDimShuffle)
-def logprob_dimshuffle(op: MeasurableDimShuffle, values, base_var, **kwargs):
-    """Compute the log-likelihood graph for a `MeasurableDimShuffle`."""
-    (value,) = values
+@node_rewriter([LogprobQuery])
+def measurable_dimshuffle_query(fgraph, node):
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case MeasurableDimShuffle() as op, base_var:
+            pass
+        case _:
+            return None
 
-    # Reverse the effects of dimshuffle on the value variable
-    # First, drop any augmented dimensions and reinsert any dropped dimensions
-    undo_ds: list[int | str] = [i for i, o in enumerate(op.new_order) if o != "x"]
-    dropped_dims = tuple(op.drop)
-    for dropped_dim in dropped_dims:
-        undo_ds.insert(dropped_dim, "x")
-    value = value.dimshuffle(undo_ds)
-
-    # Then, unshuffle remaining dims
-    original_shuffle = list(op.shuffle)
-    for dropped_dim in dropped_dims:
-        original_shuffle.insert(dropped_dim, dropped_dim)
-    undo_ds = [original_shuffle.index(i) for i in range(len(original_shuffle))]
-    value = value.dimshuffle(undo_ds)
-
-    raw_logp = _logprob_helper(base_var, value)
-
-    # Re-apply original dimshuffle, ignoring any support dimensions consumed by
-    # the logprob function. This assumes that support dimensions are always in
-    # the rightmost positions, and all we need to do is to discard the highest
-    # indexes in the original dimshuffle order. Otherwise, there is no way of
-    # knowing which dimensions were consumed by the logprob function.
-    redo_ds = [o for o in op.new_order if o == "x" or o < raw_logp.ndim]
-    return raw_logp.dimshuffle(redo_ds)
+    value = DimShuffle(input_ndim=expr.ndim, new_order=op.value_order)(value)
+    child_query = LogprobQuery.for_factor(base_var, value, op.input_supp_axes)
+    return [child_query.dimshuffle(op.factor_order)]
 
 
 def _elemwise_root(var: TensorVariable) -> TensorVariable | None:
@@ -322,35 +342,6 @@ def _elemwise_root(var: TensorVariable) -> TensorVariable | None:
         return None
 
 
-def _elemwise_univariate_chain(fgraph, node) -> bool:
-    # Check whether only Elemwise operations connect a base univariate RV to the valued node through var.
-    inp = node.inputs[0]
-    [out] = node.outputs
-
-    # Check that the root is a univariate distribution linked by only elemwise operations
-    root = _elemwise_root(inp)
-    if root is None:
-        return False
-    elif root.owner.op.ndim_supp != 0:
-        # This is still fine if the variable is directly valued
-        return any(get_related_valued_nodes(fgraph, node))
-
-    def elemwise_leaf(var: TensorVariable, clients=fgraph.clients) -> bool:
-        var_clients = clients[var]
-        if len(var_clients) != 1:
-            return False
-        [(client, _)] = var_clients
-        if isinstance(client.op, ValuedRV):
-            return True
-        elif isinstance(client.op, Elemwise) and len(client.outputs) == 1:
-            return elemwise_leaf(client.outputs[0])
-        else:
-            return False
-
-    # Check that the path to the valued node consists only of elemwise operations
-    return elemwise_leaf(out)
-
-
 @node_rewriter([DimShuffle])
 def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
     r"""Find `Dimshuffle`\s for which a `logprob` can be computed."""
@@ -360,20 +351,15 @@ def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
     if not filter_measurable_variables(node.inputs):
         return None
 
-    # In cases where DimShuffle transposes dimensions, we only apply this rewrite when only Elemwise
-    # operations separate it from the valued node. Further transformations likely need to know where
-    # the support axes are for a correct implementation (and thus assume they are the rightmost axes).
-    # TODO: When we include the support axis as meta information in each  intermediate MeasurableVariable,
-    #  we can lift this restriction (see https://github.com/pymc-devs/pymc/issues/6360)
-    if tuple(node.op.shuffle) != tuple(sorted(node.op.shuffle)) and not _elemwise_univariate_chain(
-        fgraph, node
+    [base_var] = node.inputs
+    supp_axes = get_support_axes(base_var)
+    if supp_axes is None or any(
+        axis in supp_axes or base_var.type.shape[axis] != 1 for axis in node.op.drop
     ):
         return None
 
-    base_var = node.inputs[0]
-
     measurable_dimshuffle = MeasurableDimShuffle(
-        input_ndim=node.op.input_ndim, new_order=node.op.new_order
+        input_ndim=node.op.input_ndim, new_order=node.op.new_order, input_supp_axes=supp_axes
     )(base_var)
     assert isinstance(measurable_dimshuffle, TensorVariable)
 
@@ -732,6 +718,10 @@ measurable_ir_rewrites_db.register(
     "find_measurable_dimshuffles", find_measurable_dimshuffles, "basic", "tensor"
 )
 
+logprob_query_rewrites_db.register(
+    "measurable_dimshuffle_query", measurable_dimshuffle_query, "basic", "tensor"
+)
+
 early_measurable_ir_rewrites_db.register(
     "find_measurable_stacks",
     find_measurable_stacks,
@@ -746,7 +736,7 @@ measurable_ir_rewrites_db.register(
     "tensor",
 )
 
-measurable_ir_rewrites_db.register(
+logprob_query_rewrites_db.register(
     "measurable_split",
     measurable_split,
     "basic",
