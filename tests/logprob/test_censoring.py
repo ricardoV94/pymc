@@ -43,10 +43,9 @@ import scipy.stats as st
 
 from pymc import logp
 from pymc.logprob import conditional_logp
-from pymc.logprob.basic import icdf, logcdf
+from pymc.logprob.basic import icdf, logcdf, transformed_conditional_logp
 from pymc.logprob.censoring import MeasurableClip
 from pymc.logprob.rewriting import construct_ir_fgraph
-from pymc.logprob.transform_value import TransformValuesRewrite
 from pymc.logprob.transforms import LogTransform
 from pymc.testing import assert_no_rvs
 
@@ -251,9 +250,12 @@ def test_clip_transform():
 
     cens_x_vv = cens_x_rv.clone()
 
-    transform = TransformValuesRewrite({cens_x_vv: LogTransform()})
-    logp = conditional_logp({cens_x_rv: cens_x_vv}, extra_rewrites=transform)
-    logp_combined = pt.sum([pt.sum(factor) for factor in logp.values()])
+    [logp] = transformed_conditional_logp(
+        [cens_x_rv],
+        rvs_to_values={cens_x_rv: cens_x_vv},
+        rvs_to_transforms={cens_x_rv: LogTransform()},
+    )
+    logp_combined = logp.sum()
 
     cens_x_vv_testval = -1
     obs_logp = logp_combined.eval({cens_x_vv: cens_x_vv_testval})
