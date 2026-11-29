@@ -24,14 +24,13 @@ from collections.abc import Iterable
 from functools import partial
 
 import numpy as np
-import pytensor
 import pytensor.tensor as pt
 
 from pytensor.graph.basic import Apply, Variable
 from pytensor.graph.op import Op
-from pytensor.scalar import UnaryScalarOp, upgrade_to_float_no_complex
+
+# from pytensor.scalar import UnaryScalarOp, upgrade_to_float_no_complex
 from pytensor.tensor import gammaln
-from pytensor.tensor.elemwise import Elemwise
 from pytensor.utils import lazy_scipy_module
 from pytensor.xtensor.basic import xtensor_from_tensor
 from pytensor.xtensor.type import XTensorVariable
@@ -301,35 +300,35 @@ class SplineWrapper(Op):
         return [x_grad * self.grad_op(x)]
 
 
-class I1e(UnaryScalarOp):
-    """Modified Bessel function of the first kind of order 1, exponentially scaled."""
-
-    nfunc_spec = ("scipy.special.i1e", 1, 1)
-
-    def impl(self, x):
-        return special.i1e(x)
-
-
-i1e_scalar = I1e(upgrade_to_float_no_complex, name="i1e")
-i1e = Elemwise(i1e_scalar, name="Elemwise{i1e,no_inplace}")
+# class I1e(UnaryScalarOp):
+#     """Modified Bessel function of the first kind of order 1, exponentially scaled."""
+#
+#     nfunc_spec = ("scipy.special.i1e", 1, 1)
+#
+#     def impl(self, x):
+#         return special.i1e(x)
 
 
-class I0e(UnaryScalarOp):
-    """Modified Bessel function of the first kind of order 0, exponentially scaled."""
-
-    nfunc_spec = ("scipy.special.i0e", 1, 1)
-
-    def impl(self, x):
-        return special.i0e(x)
-
-    def grad(self, inp, grads):
-        (x,) = inp
-        (gz,) = grads
-        return (gz * (i1e_scalar(x) - pytensor.scalar.sign(x) * i0e_scalar(x)),)
+# i1e_scalar = I1e(upgrade_to_float_no_complex, name="i1e")
+# i1e = Elemwise(i1e_scalar, name="Elemwise{i1e,no_inplace}")
 
 
-i0e_scalar = I0e(upgrade_to_float_no_complex, name="i0e")
-i0e = Elemwise(i0e_scalar, name="Elemwise{i0e,no_inplace}")
+# class I0e(UnaryScalarOp):
+#     """Modified Bessel function of the first kind of order 0, exponentially scaled."""
+#
+#     nfunc_spec = ("scipy.special.i0e", 1, 1)
+#
+#     def impl(self, x):
+#         return special.i0e(x)
+#
+#     def grad(self, inp, grads):
+#         (x,) = inp
+#         (gz,) = grads
+#         return (gz * (i1e_scalar(x) - pytensor.scalar.sign(x) * i0e_scalar(x)),)
+#
+#
+# i0e_scalar = I0e(upgrade_to_float_no_complex, name="i0e")
+# i0e = Elemwise(i0e_scalar, name="Elemwise{i0e,no_inplace}")
 
 
 def random_choice(p, size):

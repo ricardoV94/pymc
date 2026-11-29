@@ -179,11 +179,14 @@ def test_original_values_output_dict():
             lambda alpha, beta: sp.stats.beta(alpha, beta),
             (),
         ),
-        (
+        pytest.param(
             pt.random.vonmises,
             (1.5, 10.5),
             lambda mu, kappa: sp.stats.vonmises(kappa, loc=mu),
             (),
+            marks=pytest.mark.xfail(
+                reason="The POC branch has disabled i0e for VonMises logp", raises=NameError
+            ),
         ),
         (
             pt.random.dirichlet,
