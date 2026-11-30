@@ -538,6 +538,29 @@ def test_branching_and_invertibility():
     np.testing.assert_allclose(z_logp, stats.norm.logpdf(z_test, loc=[y1_exp_test, y2_log_test]))
 
 
+@pytest.mark.xfail(
+    raises=NotImplementedError,
+    reason="Inverting a valued transform to resolve another transform is deferred",
+)
+def test_transform_conditioning_on_inverted_value():
+    base_rv = pt.random.normal()
+    x = pt.exp(base_rv)
+    y = base_rv + pt.random.beta(2, 3)
+    x_value = x.type(name="x")
+    y_value = y.type(name="y")
+
+    terms = conditional_logp({x: x_value, y: y_value})
+    x_logp, y_logp = terms[x_value], terms[y_value]
+    assert_no_rvs([x_logp, y_logp])
+    logp_fn = pytensor.function([x_value, y_value], [x_logp, y_logp])
+
+    x_test, y_test = 2.0, 1.0
+    base_value = np.log(x_test)
+    actual_x_logp, actual_y_logp = logp_fn(x_test, y_test)
+    np.testing.assert_allclose(actual_x_logp, stats.norm.logpdf(base_value) - base_value)
+    np.testing.assert_allclose(actual_y_logp, stats.beta.logpdf(y_test - base_value, 2, 3))
+
+
 @pytest.fixture(scope="module")
 def multiout_measurable_op():
     # Create a dummy Op that just returns the two inputs
