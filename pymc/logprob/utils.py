@@ -54,7 +54,7 @@ from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.variable import TensorVariable
 
-from pymc.logprob.abstract import MeasurableOp, ValuedRV, _logprob
+from pymc.logprob.abstract import MeasurableOp, MeasureKind, ValuedRV, _logprob
 from pymc.pytensorf import replace_vars_in_graphs
 
 if typing.TYPE_CHECKING:
@@ -242,6 +242,8 @@ class DiracDelta(MeasurableOp, Op):
     """An `Op` that represents a Dirac-delta distribution."""
 
     __props__ = ("rtol", "atol")
+    supp_axes = ()
+    measure_kind = MeasureKind.DISCRETE
 
     def __init__(self, rtol=1e-5, atol=1e-8):
         self.rtol = rtol

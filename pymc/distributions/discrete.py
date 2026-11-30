@@ -48,6 +48,7 @@ from pymc.distributions.dist_math import (
 )
 from pymc.distributions.distribution import Discrete, SymbolicRandomVariable
 from pymc.distributions.shape_utils import implicit_size_from_params, rv_size_is_none
+from pymc.logprob.abstract import MeasureKind
 from pymc.logprob.basic import logcdf, logp
 from pymc.math import sigmoid
 from pymc.pytensorf import normalize_rng_param
@@ -408,6 +409,7 @@ class Bernoulli(Discrete):
 
 class DiscreteWeibullRV(SymbolicRandomVariable):
     name = "discrete_weibull"
+    measure_kind = MeasureKind.DISCRETE
     extended_signature = "[rng],[size],(),()->[rng],()"
     _print_name = ("DiscreteWeibull", "\\operatorname{DiscreteWeibull}")
 

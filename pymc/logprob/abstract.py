@@ -38,6 +38,7 @@ import abc
 import warnings
 
 from collections.abc import Sequence
+from enum import Enum, auto
 from functools import singledispatch
 
 from pytensor.graph import Apply, Op, Variable
@@ -46,6 +47,7 @@ from pytensor.tensor import TensorVariable, log1mexp
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.random.op import RandomVariable
+from pytensor.tensor.type import discrete_dtypes, float_dtypes
 
 
 @singledispatch
@@ -169,11 +171,56 @@ def _icdf_helper(rv, value):
     return rv_icdf
 
 
+class MeasureKind(Enum):
+    CONTINUOUS = auto()
+    DISCRETE = auto()
+    MIXED = auto()
+
+
 class MeasurableOp(abc.ABC):
     """An operation whose outputs can be assigned a measure/log-probability."""
 
+    supp_axes: tuple[int, ...] | None = None
+    measure_kind: MeasureKind | None = None
+
+    @property
+    def ndim_supp(self) -> int | None:
+        return None if self.supp_axes is None else len(self.supp_axes)
+
 
 MeasurableOp.register(RandomVariable)
+
+
+def get_measure_kind(rv: Variable | Op | None) -> MeasureKind | None:
+    """Read an output's measure kind, using the declared dtype for base RandomVariables."""
+    if isinstance(rv, Variable):
+        op = rv.owner_op
+        if (kinds := getattr(op, "output_measure_kinds", None)) is not None:
+            return kinds[rv.owner.outputs.index(rv)]
+    else:
+        op = rv
+    if (kind := getattr(op, "measure_kind", None)) is not None:
+        return kind
+    if not isinstance(op, RandomVariable):
+        return None
+
+    if op.dtype in float_dtypes:
+        return MeasureKind.CONTINUOUS
+    if op.dtype in discrete_dtypes:
+        return MeasureKind.DISCRETE
+    return None
+
+
+def get_support_axes(rv: TensorVariable) -> tuple[int, ...] | None:
+    """Return support axes in the coordinates of the measurable tensor."""
+    op = rv.owner_op
+    if (output_axes := getattr(op, "output_supp_axes", None)) is not None:
+        return output_axes[rv.owner.outputs.index(rv)]
+    if (axes := getattr(op, "supp_axes", None)) is not None:
+        return axes
+    if (ndim_supp := getattr(op, "ndim_supp", None)) is not None:
+        return tuple(range(rv.ndim - ndim_supp, rv.ndim))
+    return None
 
 
 class MeasurableElemwise(MeasurableOp, Elemwise):

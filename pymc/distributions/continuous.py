@@ -52,7 +52,7 @@ from pytensor.tensor.random.utils import normalize_size_param
 from pytensor.tensor.variable import TensorConstant, TensorVariable
 
 from pymc.distributions.custom import CustomDist
-from pymc.logprob.abstract import _logprob_helper
+from pymc.logprob.abstract import MeasureKind, _logprob_helper
 from pymc.logprob.basic import TensorLike, icdf
 from pymc.pytensorf import normalize_rng_param
 
@@ -1291,6 +1291,7 @@ class Beta(UnitContinuous):
 
 class KumaraswamyRV(SymbolicRandomVariable):
     name = "kumaraswamy"
+    measure_kind = MeasureKind.CONTINUOUS
     extended_signature = "[rng],[size],(),()->[rng],()"
     _print_name = ("Kumaraswamy", "\\operatorname{Kumaraswamy}")
 
@@ -2316,6 +2317,7 @@ class Cauchy(Continuous):
 
 class HalfCauchyRV(SymbolicRandomVariable):
     name = "halfcauchy"
+    measure_kind = MeasureKind.CONTINUOUS
     extended_signature = "[rng],[size],()->[rng],()"
     _print_name = ("HalfCauchy", "\\operatorname{HalfCauchy}")
 
@@ -2720,6 +2722,7 @@ class ChiSquared:
 
 class WeibullBetaRV(SymbolicRandomVariable):
     name = "weibull"
+    measure_kind = MeasureKind.CONTINUOUS
     extended_signature = "[rng],[size],(),()->[rng],()"
     _print_name = ("Weibull", "\\operatorname{Weibull}")
 
@@ -2968,6 +2971,7 @@ class HalfStudentT(PositiveContinuous):
 
 class ExGaussianRV(SymbolicRandomVariable):
     name = "exgaussian"
+    measure_kind = MeasureKind.CONTINUOUS
     extended_signature = "[rng],[size],(),(),()->[rng],()"
     _print_name = ("ExGaussian", "\\operatorname{ExGaussian}")
 

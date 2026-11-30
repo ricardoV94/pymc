@@ -38,7 +38,7 @@ from pymc import SymbolicRandomVariable, modelcontext
 from pymc.dims.distributions.transforms import DimTransform, log_odds_transform, log_transform
 from pymc.distributions.distribution import _support_point, support_point
 from pymc.distributions.shape_utils import DimsWithEllipsis, convert_dims_with_ellipsis
-from pymc.logprob.abstract import MeasurableOp, _icdf, _logccdf, _logcdf, _logprob
+from pymc.logprob.abstract import MeasurableOp, MeasureKind, _icdf, _logccdf, _logcdf, _logprob
 from pymc.logprob.rewriting import logprob_rewrites_db, measurable_ir_rewrites_db
 from pymc.logprob.tensor import MeasurableDimShuffle
 from pymc.logprob.utils import filter_measurable_variables
@@ -72,9 +72,20 @@ class DimSymbolicRandomVariable(MeasurableOp, RNGConsumerOp, OpFromGraph):
     when it requires build-time state (as in CustomDist).
     """
 
-    def __init__(self, *args, extra_dims: Sequence[str] = (), **kwargs):
+    def __init__(
+        self,
+        *args,
+        extra_dims: Sequence[str] = (),
+        measure_kind: MeasureKind | None = None,
+        supp_axes: tuple[int, ...] | None = None,
+        **kwargs,
+    ):
         # The inputs must be (*params, *extra_dim_lengths, rng)
         self.extra_dims = tuple(extra_dims)
+        if measure_kind is not None:
+            self.measure_kind = measure_kind
+        if supp_axes is not None:
+            self.supp_axes = supp_axes
         kwargs.setdefault("inline", True)
         kwargs.setdefault("on_unused_input", "ignore")
         super().__init__(*args, **kwargs)

@@ -68,12 +68,15 @@ from pytensor.tensor.variable import TensorConstant
 
 from pymc.logprob.abstract import (
     MeasurableElemwise,
+    MeasureKind,
     _icdf,
     _icdf_helper,
     _logccdf_helper,
     _logcdf,
     _logcdf_helper,
     _logprob,
+    get_measure_kind,
+    get_support_axes,
 )
 from pymc.logprob.rewriting import measurable_ir_rewrites_db
 from pymc.logprob.utils import (
@@ -87,10 +90,16 @@ class MeasurableClip(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a clipped RV sub-graph.
 
     A bound that is the clipped variable itself marks that side as unbounded, which is
-    what the logprob methods read it back as.
+    what the query rewrite reads back.
     """
 
     valid_scalar_types = (Clip,)
+    __props__ = (*MeasurableElemwise.__props__, "measure_kind", "supp_axes")
+
+    def __init__(self, *, measure_kind, supp_axes):
+        self.measure_kind = measure_kind
+        self.supp_axes = supp_axes
+        super().__init__(scalar_clip)
 
 
 @node_rewriter(tracks=[clip])
@@ -133,6 +142,16 @@ def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVari
             )
         base_var = inner_base
 
+    supp_axes = get_support_axes(base_var)
+    if supp_axes:
+        return None
+
+    measure_kind = get_measure_kind(base_var)
+    if measure_kind is MeasureKind.CONTINUOUS and (
+        lower_bound is not None or upper_bound is not None
+    ):
+        measure_kind = MeasureKind.MIXED
+
     # The variable itself is used as the unbounded sentinel because, unlike +-inf
     # constants, it does not upcast discrete variables
     if lower_bound is None:
@@ -140,8 +159,8 @@ def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVari
     if upper_bound is None:
         upper_bound = base_var
 
-    clipped_rv = (
-        MeasurableClip(scalar_clip).make_node(base_var, lower_bound, upper_bound).outputs[0]
+    clipped_rv = MeasurableClip(measure_kind=measure_kind, supp_axes=supp_axes)(
+        base_var, lower_bound, upper_bound
     )
     # Dropping an infinite bound also drops the upcast it forced on the original clip,
     # which must be restored for the replacement to be type-compatible.
@@ -298,6 +317,8 @@ class MeasurableRound(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a rounded RV sub-graph."""
 
     valid_scalar_types = (RoundHalfToEven, RoundHalfAwayFromZero, Floor, Ceil, Trunc)
+    measure_kind = MeasureKind.DISCRETE
+    supp_axes = ()
 
 
 @node_rewriter(tracks=[ceil, floor, round_half_to_even, round_half_away_from_zero, trunc])

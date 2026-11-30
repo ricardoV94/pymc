@@ -51,7 +51,7 @@ from pymc.distributions.shape_utils import (
     rv_size_is_none,
     shape_from_dims,
 )
-from pymc.logprob.abstract import MeasurableOp, _icdf, _logccdf, _logcdf, _logprob
+from pymc.logprob.abstract import MeasurableOp, MeasureKind, _icdf, _logccdf, _logcdf, _logprob
 from pymc.logprob.basic import logp
 from pymc.logprob.rewriting import logprob_rewrites_db
 from pymc.pytensorf import (
@@ -354,11 +354,14 @@ class SymbolicRandomVariable(MeasurableOp, RNGConsumerOp, OpFromGraph):
         self,
         *args,
         extended_signature: str | None = None,
+        measure_kind: MeasureKind | None = None,
         **kwargs,
     ):
         """Initialize a SymbolicRandomVariable class."""
         if extended_signature is not None:
             self.extended_signature = extended_signature
+        if measure_kind is not None:
+            self.measure_kind = measure_kind
 
         if "signature" in kwargs:
             self.extended_signature = kwargs.pop("signature")
@@ -723,6 +726,7 @@ class Continuous(Distribution):
 
 class DiracDeltaRV(SymbolicRandomVariable):
     name = "diracdelta"
+    measure_kind = MeasureKind.DISCRETE
     extended_signature = "[size],()->()"
     _print_name = ("DiracDelta", "\\operatorname{DiracDelta}")
 
