@@ -182,7 +182,7 @@ def find_measurable_xtensor_from_tensor(fgraph, node) -> list[XTensorVariable] |
             input_ndim=ds_node.op.input_ndim,
             new_order=ds_node.op.new_order,
             input_supp_axes=tuple(range(x.ndim - ndim_supp, x.ndim)),
-            measure_kind=get_measure_kind(x.owner.op),
+            measure_kind=get_measure_kind(x),
         )(x)
 
         if ndim_supp:

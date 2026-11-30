@@ -142,7 +142,7 @@ class _BaseMixtureRV(SymbolicRandomVariable):
             comps_s = ",".join(f"({s})" for _ in components)
             extended_signature = f"[rng],(w),{comps_s}->[rng],({s})"
 
-        kinds = {get_measure_kind(component.owner_op) for component in components}
+        kinds = {get_measure_kind(component) for component in components}
         measure_kind = None
         if None not in kinds:
             measure_kind = kinds.pop() if len(kinds) == 1 else MeasureKind.MIXED

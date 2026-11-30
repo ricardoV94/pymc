@@ -194,8 +194,14 @@ class MeasurableOp(abc.ABC):
 MeasurableOp.register(RandomVariable)
 
 
-def get_measure_kind(op: Op | None) -> MeasureKind | None:
-    """Read an Op's measure kind, using the declared dtype for base RandomVariables."""
+def get_measure_kind(rv: Variable | Op | None) -> MeasureKind | None:
+    """Read an output's measure kind, using the declared dtype for base RandomVariables."""
+    if isinstance(rv, Variable):
+        op = rv.owner_op
+        if (kinds := getattr(op, "output_measure_kinds", None)) is not None:
+            return kinds[rv.owner.outputs.index(rv)]
+    else:
+        op = rv
     if (kind := getattr(op, "measure_kind", None)) is not None:
         return kind
     if not isinstance(op, RandomVariable):

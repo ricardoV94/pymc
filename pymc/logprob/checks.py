@@ -77,7 +77,7 @@ def find_measurable_specify_shapes(fgraph, node) -> list[TensorVariable] | None:
         return None
 
     new_op = MeasurableSpecifyShape(
-        supp_axes=get_support_axes(base_rv), measure_kind=get_measure_kind(base_rv.owner_op)
+        supp_axes=get_support_axes(base_rv), measure_kind=get_measure_kind(base_rv)
     )
     new_rv = cast(TensorVariable, new_op(base_rv, *shape))
 
@@ -119,7 +119,7 @@ def find_measurable_check_and_raise(fgraph, node) -> list[TensorVariable] | None
         exc_type=op.exc_type,
         msg=op.msg,
         supp_axes=get_support_axes(base_rv),
-        measure_kind=get_measure_kind(base_rv.owner_op),
+        measure_kind=get_measure_kind(base_rv),
     )
     new_rv = new_op.make_node(base_rv, *conds).default_output()
 

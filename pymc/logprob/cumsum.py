@@ -114,7 +114,7 @@ def find_measurable_cumsums(fgraph, node) -> list[TensorVariable] | None:
     new_op = MeasurableCumsum(
         axis=node.op.axis or 0,
         input_supp_axes=input_supp_axes,
-        measure_kind=get_measure_kind(base_rv.owner_op),
+        measure_kind=get_measure_kind(base_rv),
     )
     new_rv = new_op.make_node(base_rv).default_output()
 

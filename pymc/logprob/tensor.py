@@ -117,7 +117,7 @@ def find_measurable_stacks(fgraph, node):
                     return None
                 seen_measurable.add(var)
 
-    kinds = {get_measure_kind(var.owner_op) for var in components}
+    kinds = {get_measure_kind(var) for var in components}
     if len(kinds) == 1:
         (measure_kind,) = kinds
     else:
@@ -194,7 +194,7 @@ def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
             node.op.len_splits,
             axis,
             supp_axes,
-            measure_kind=get_measure_kind(x.owner_op),
+            measure_kind=get_measure_kind(x),
         )
         .make_node(x, splits)
         .outputs
@@ -319,7 +319,7 @@ def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
         input_ndim=node.op.input_ndim,
         new_order=node.op.new_order,
         input_supp_axes=supp_axes,
-        measure_kind=get_measure_kind(base_var.owner_op),
+        measure_kind=get_measure_kind(base_var),
     )(base_var)
     assert isinstance(measurable_dimshuffle, TensorVariable)
 
@@ -483,7 +483,7 @@ def find_measurable_casts(fgraph, node) -> list[TensorVariable] | None:
 
     cast_op = MeasurableCast(
         node.op.scalar_op,
-        measure_kind=get_measure_kind(base_var.owner_op),
+        measure_kind=get_measure_kind(base_var),
         supp_axes=get_support_axes(base_var),
     )
     return [cast_op(base_var)]  # type: ignore[list-item]
@@ -551,7 +551,7 @@ def find_measurable_identity_ops(fgraph, node) -> list | None:
 
     metadata = {
         "supp_axes": get_support_axes(base_var),
-        "measure_kind": get_measure_kind(base_var.owner_op),
+        "measure_kind": get_measure_kind(base_var),
     }
     new_op: MeasurableOp
     if isinstance(node.op, ScalarFromTensor):

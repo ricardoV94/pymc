@@ -145,7 +145,7 @@ def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVari
     if supp_axes:
         return None
 
-    measure_kind = get_measure_kind(base_var.owner_op)
+    measure_kind = get_measure_kind(base_var)
     if measure_kind is MeasureKind.CONTINUOUS and (
         lower_bound is not None or upper_bound is not None
     ):
@@ -234,7 +234,7 @@ def measurable_clip_query(fgraph, node):
     if isinstance(query, LogprobQuery):
         # Clipping pools the tails into point masses at the bounds.
         if has_upper:
-            measure_kind = get_measure_kind(base_rv.owner_op)
+            measure_kind = get_measure_kind(base_rv)
             if measure_kind not in (MeasureKind.CONTINUOUS, MeasureKind.DISCRETE):
                 return None
             ccdf_query = LogCCDFQuery(query.result_type)

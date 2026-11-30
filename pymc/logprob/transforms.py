@@ -383,7 +383,7 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
     [measurable_output] = node.outputs
     scalar_op = node.op.scalar_op
 
-    measure_kind = get_measure_kind(measurable_input.owner_op)
+    measure_kind = get_measure_kind(measurable_input)
     if measure_kind is MeasureKind.DISCRETE:
         if not (
             isinstance(scalar_op, Add) or find_negated_var(measurable_output) is measurable_input
