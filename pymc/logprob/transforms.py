@@ -77,6 +77,7 @@ from pytensor.scalar import (
     Sqrt,
     Tanh,
 )
+from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.math import (
     abs,
@@ -131,7 +132,13 @@ from pymc.logprob.abstract import (
     logccdf_query,
     logcdf_query,
 )
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.rewriting import (
+    algebraic_rewrites_db,
+    inversion_rewrites_db,
+    logprob_query_rewrites_db,
+    measurable_ir_rewrites_db,
+)
 from pymc.logprob.utils import (
     CheckParameterValue,
     check_potential_measurability,
@@ -173,6 +180,51 @@ class Transform(abc.ABC):
     def __str__(self):
         """Return a string representation of the object."""
         return f"{self.__class__.__name__}"
+
+
+@node_rewriter([Elemwise])
+def invert_elemwise(fgraph, node):
+    scalar_op = node.op.scalar_op
+    if not isinstance(scalar_op, Add | Mul | Exp | Log | Pow):
+        return None
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    if value is None:
+        return None
+
+    stochastic_indices = [
+        i
+        for i, inp in enumerate(node.inputs)
+        if ConditioningRewriter.has_stochastic_ancestor([inp])
+    ]
+    if len(stochastic_indices) != 1:
+        return None
+    [idx] = stochastic_indices
+    inp = node.inputs[idx]
+    if inp.dtype != value.dtype or not inp.dtype.startswith(("float", "int", "uint")):
+        return None
+
+    others = node.inputs[:idx] + node.inputs[idx + 1 :]
+    match scalar_op:
+        case Add():
+            inv = LocTransform(variadic_add).backward(value, *others)
+        case Exp():
+            inv = ExpTransform().backward(value)
+        case Log():
+            inv = LogTransform().backward(value)
+        case Pow() if idx == 0 and inp.dtype.startswith("float"):
+            try:
+                if pt.get_underlying_scalar_constant_value(others[0]) != -1:
+                    return None
+            except NotScalarConstantError:
+                return None
+            inv = PowerTransform(-1).backward(value)
+        case Mul() if find_negated_var(node.outputs[0]) is inp:
+            inv = -value
+        case Mul() if inp.dtype.startswith("float"):
+            inv = ScaleTransform(variadic_mul).backward(value, *others)
+        case _:
+            return None
+    return {inp: inv}
 
 
 class MeasurableTransform(MeasurableElemwise):
@@ -225,34 +277,19 @@ class MeasurableTransform(MeasurableElemwise):
 
 
 @node_rewriter([reciprocal])
-def measurable_reciprocal_to_power(fgraph, node):
-    """Convert reciprocal of `MeasurableVariable`s to power."""
-    if not filter_measurable_variables(node.inputs):
+def reciprocal_to_power(fgraph, node):
+    """Express reciprocal as a power in stochastic expressions."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     [inp] = node.inputs
     return [pt.pow(inp, -1.0)]
 
 
-@node_rewriter([sqr, sqrt])
-def measurable_sqrt_sqr_to_power(fgraph, node):
-    """Convert square root or square of `MeasurableVariable`s to power form."""
-    if not filter_measurable_variables(node.inputs):
-        return None
-
-    [inp] = node.inputs
-
-    if isinstance(node.op.scalar_op, Sqr):
-        return [pt.pow(inp, 2)]
-
-    if isinstance(node.op.scalar_op, Sqrt):
-        return [pt.pow(inp, 1 / 2)]
-
-
 @node_rewriter([true_div])
-def measurable_div_to_product(fgraph, node):
-    """Convert divisions involving `MeasurableVariable`s to products."""
-    if not filter_measurable_variables(node.inputs):
+def div_to_product(fgraph, node):
+    """Express division as multiplication by a reciprocal."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     numerator, denominator = node.inputs
@@ -271,9 +308,9 @@ def measurable_div_to_product(fgraph, node):
 
 
 @node_rewriter([neg])
-def measurable_neg_to_product(fgraph, node):
-    """Convert negation of `MeasurableVariable`s to product with `-1`."""
-    if not filter_measurable_variables(node.inputs):
+def neg_to_product(fgraph, node):
+    """Express negation as multiplication by minus one."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     inp = node.inputs[0]
@@ -281,9 +318,9 @@ def measurable_neg_to_product(fgraph, node):
 
 
 @node_rewriter([sub])
-def measurable_sub_to_neg(fgraph, node):
-    """Convert subtraction involving `MeasurableVariable`s to addition with neg."""
-    if not filter_measurable_variables(node.inputs):
+def sub_to_neg(fgraph, node):
+    """Express subtraction as addition and negation."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     minuend, subtrahend = node.inputs
@@ -291,9 +328,9 @@ def measurable_sub_to_neg(fgraph, node):
 
 
 @node_rewriter([log1p, softplus, log1mexp, log2, log10])
-def measurable_special_log_to_log(fgraph, node):
+def special_log_to_log(fgraph, node):
     """Convert log1p, log1mexp, softplus, log2, log10 of `MeasurableVariable`s to log form."""
-    if not filter_measurable_variables(node.inputs):
+    if not check_potential_measurability(node.inputs):
         return None
 
     [inp] = node.inputs
@@ -305,24 +342,39 @@ def measurable_special_log_to_log(fgraph, node):
     if isinstance(node.op.scalar_op, Log1mexp):
         return [pt.log(1 - pt.exp(inp))]
     if isinstance(node.op.scalar_op, Log2):
-        return [pt.log(inp) / pt.log(2)]
+        return [pt.log(inp) / pt.log(pt.constant(2, dtype=node.outputs[0].dtype))]
     if isinstance(node.op.scalar_op, Log10):
-        return [pt.log(inp) / pt.log(10)]
+        return [pt.log(inp) / pt.log(pt.constant(10, dtype=node.outputs[0].dtype))]
 
 
 @node_rewriter([expm1, sigmoid, exp2])
-def measurable_special_exp_to_exp(fgraph, node):
-    """Convert expm1, sigmoid, and exp2 of `MeasurableVariable`s to xp form."""
-    if not filter_measurable_variables(node.inputs):
+def special_exp_to_exp(fgraph, node):
+    """Lower expm1, sigmoid, and exp2 to elementary operations."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     [inp] = node.inputs
     if isinstance(node.op.scalar_op, Exp2):
-        return [pt.exp(pt.log(2) * inp)]
+        return [pt.exp(pt.log(pt.constant(2, dtype=node.outputs[0].dtype)) * inp)]
     if isinstance(node.op.scalar_op, Expm1):
         return [pt.add(pt.exp(inp), -1)]
     if isinstance(node.op.scalar_op, Sigmoid):
-        return [1 / (1 + pt.exp(-inp))]
+        return [pt.reciprocal(1 + pt.exp(-inp))]
+
+
+@node_rewriter([sqr, sqrt])
+def measurable_sqrt_sqr_to_power(fgraph, node):
+    """Convert square root or square of `MeasurableVariable`s to power form."""
+    if not filter_measurable_variables(node.inputs):
+        return None
+
+    [inp] = node.inputs
+
+    if isinstance(node.op.scalar_op, Sqr):
+        return [pt.pow(inp, 2)]
+
+    if isinstance(node.op.scalar_op, Sqrt):
+        return [pt.pow(inp, 1 / 2)]
 
 
 @node_rewriter([pow])
@@ -590,55 +642,18 @@ def measurable_transform_icdf_query(fgraph, node):
     return [result]
 
 
-measurable_ir_rewrites_db.register(
-    "measurable_reciprocal_to_power",
-    measurable_reciprocal_to_power,
-    "basic",
-    "transform",
-)
+inversion_rewrites_db.register("invert_elemwise", invert_elemwise, "basic", "transforms")
 
+algebraic_rewrites_db.register("reciprocal_to_power", reciprocal_to_power, "basic", "transform")
+algebraic_rewrites_db.register("div_to_product", div_to_product, "basic", "transform")
+algebraic_rewrites_db.register("neg_to_product", neg_to_product, "basic", "transform")
+algebraic_rewrites_db.register("sub_to_neg", sub_to_neg, "basic", "transform")
+algebraic_rewrites_db.register("special_log_to_log", special_log_to_log, "basic", "transform")
+algebraic_rewrites_db.register("special_exp_to_exp", special_exp_to_exp, "basic", "transform")
 
 measurable_ir_rewrites_db.register(
     "measurable_sqrt_sqr_to_power",
     measurable_sqrt_sqr_to_power,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_div_to_product",
-    measurable_div_to_product,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_neg_to_product",
-    measurable_neg_to_product,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_sub_to_neg",
-    measurable_sub_to_neg,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_special_log_to_log",
-    measurable_special_log_to_log,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_special_exp_to_exp",
-    measurable_special_exp_to_exp,
     "basic",
     "transform",
 )
@@ -949,6 +964,9 @@ class PowerTransform(Transform):
         return pt.power(value, self.power)
 
     def backward(self, value, *inputs):
+        if self.power == -1:
+            return pt.reciprocal(value)
+
         inv_power = 1 / self.power
 
         # Powers that don't admit negative values

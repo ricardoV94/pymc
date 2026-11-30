@@ -42,8 +42,37 @@ from pytensor.tensor import TensorVariable
 from pytensor.tensor.extra_ops import CumOp
 
 from pymc.logprob.abstract import LogprobQuery, MeasurableOp, get_measure_kind, get_support_axes
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.rewriting import (
+    inversion_rewrites_db,
+    logprob_query_rewrites_db,
+    measurable_ir_rewrites_db,
+)
 from pymc.logprob.utils import filter_measurable_variables
+
+
+def inverse_cumsum(value: TensorVariable, axis: int) -> TensorVariable:
+    """Recover increments, including the initial value."""
+    first = [slice(None)] * value.ndim
+    first[axis] = slice(0, 1)
+    return pt.concatenate([value[tuple(first)], pt.diff(value, axis=axis)], axis=axis)
+
+
+@node_rewriter([CumOp])
+def invert_cumsum(fgraph, node):
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    axis = node.op.axis
+    [out] = node.outputs
+    [inp] = node.inputs
+    if (
+        value is None
+        or node.op.mode != "add"
+        or (axis is None and out.ndim != 1)
+        or out.dtype != inp.dtype
+        or out.ndim != inp.ndim
+    ):
+        return None
+    return {inp: inverse_cumsum(value, axis or 0)}
 
 
 class MeasurableCumsum(MeasurableOp, CumOp):
@@ -67,19 +96,7 @@ def measurable_cumsum_query(fgraph, node):
         case _:
             return None
 
-    value_diff = pt.diff(value, axis=op.axis)
-    value_diff = pt.concatenate(
-        (
-            # Take first element of axis and add a broadcastable dimension so
-            # that it can be concatenated with the rest of value_diff
-            pt.shape_padaxis(
-                pt.take(value, 0, axis=op.axis),
-                axis=op.axis,
-            ),
-            value_diff,
-        ),
-        axis=op.axis,
-    )
+    value_diff = inverse_cumsum(value, op.axis)
 
     query = node.op
     logp = query.with_inferred_result_type(base_rv, value_diff, op.input_supp_axes)
@@ -131,3 +148,5 @@ measurable_ir_rewrites_db.register(
 logprob_query_rewrites_db.register(
     "measurable_cumsum_query", measurable_cumsum_query, "basic", "cumsum"
 )
+
+inversion_rewrites_db.register("invert_cumsum", invert_cumsum, "basic", "cumsum")

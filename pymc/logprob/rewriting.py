@@ -35,12 +35,14 @@
 #   SOFTWARE.
 
 from collections.abc import Sequence
+from functools import partial
 
 from pytensor.compile.mode import optdb
 from pytensor.graph.basic import AtomicVariable, Variable
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import (
     GraphRewriter,
+    SequentialGraphRewriter,
     node_rewriter,
     out2in,
 )
@@ -78,7 +80,9 @@ from pymc.logprob.abstract import (
     _logccdf_helper,
     _logcdf_helper,
     _logprob_helper,
+    valued_rv,
 )
+from pymc.logprob.conditioning import ConditioningRewriter
 from pymc.logprob.utils import DiracDelta
 
 inc_subtensor_ops = (IncSubtensor, AdvancedIncSubtensor)
@@ -124,7 +128,20 @@ def remove_DiracDelta(fgraph, node):
 logprob_rewrites_basic_query = RewriteDatabaseQuery(include=["basic"])
 logprob_rewrites_cleanup_query = RewriteDatabaseQuery(include=["cleanup"])
 
-logprob_rewrites_db = SequenceDB()
+
+def is_query_target(edge):
+    client, idx = edge
+    return idx == 0 and isinstance(client.op, AbstractLogprobQuery)
+
+
+def logprob_rewrite_failure(exc, pipeline, rewriter):
+    """Propagate conditioning errors from the rewrite sequence."""
+    if isinstance(rewriter, ConditioningRewriter):
+        raise exc
+    SequentialGraphRewriter.warn(exc, pipeline, rewriter)
+
+
+logprob_rewrites_db = SequenceDB(failure_callback=logprob_rewrite_failure)
 logprob_rewrites_db.name = "logprob_rewrites_db"
 
 early_measurable_ir_rewrites_db = LocalGroupDB()
@@ -175,6 +192,14 @@ logprob_rewrites_db.register(
     "basic",
     position=1,
 )
+
+algebraic_rewrites_db = EquilibriumDB()
+logprob_rewrites_db.register("algebraic_rewrites", algebraic_rewrites_db, "basic", position=1.1)
+
+inversion_rewrites_db = EquilibriumDB(
+    eq_rewriter_class=partial(ConditioningRewriter, is_protected_edge=is_query_target)
+)
+logprob_rewrites_db.register("conditioning_inversion", inversion_rewrites_db, "basic", position=1.2)
 
 # These rewrites convert un-measurable variables into their measurable forms,
 # but they need to be reapplied, because some of the measurable forms require
@@ -273,28 +298,30 @@ def rewrite_logprob_queries(
     **kwargs,
 ) -> list[Variable]:
     """Rewrite probability queries and restore their supplied value graphs."""
-    cloned_values = {value: value.clone() for value in rv_values.values()}
+    query_nodes = [var.owner for var in queries if isinstance(var.owner_op, AbstractLogprobQuery)]
+    # Temporary outputs carry each observation through normalization and inversion.
+    outputs = [*queries, *(valued_rv(rv, value) for rv, value in rv_values.items())]
+    cloned_values = {
+        value: value.clone()
+        for value in dict.fromkeys([*rv_values.values(), *(node.inputs[1] for node in query_nodes)])
+    }
     memo = cloned_values.copy()
     inputs = [
         var
-        for var in ancestors(queries, blockers=cloned_values)
+        for var in ancestors(outputs, blockers=cloned_values)
         if not isinstance(var, AtomicVariable) and (var.owner is None or var in cloned_values)
     ]
-    fgraph = FunctionGraph(inputs, list(queries), copy_inputs=False, copy_orphans=False, memo=memo)
-
-    for rv, value in rv_values.items():
-        ir_rv = memo.get(rv)
-        ir_value = cloned_values[value]
-        if ir_rv is None or not ir_rv.type.is_super(ir_value.type):
-            continue
-        for client, idx in list(fgraph.clients.get(ir_rv, ())):
-            if not (isinstance(client.op, AbstractLogprobQuery) and idx == 0):
-                fgraph.change_node_input(client, idx, ir_value, import_missing=True)
-
+    fgraph = FunctionGraph(inputs, outputs, copy_inputs=False, copy_orphans=False, memo=memo)
     fgraph.logprob_kwargs = kwargs
     if ir_rewriter is None:
         ir_rewriter = logprob_rewrites_db.query(logprob_rewrites_basic_query)
+
+    if rv_values:
+        ConditioningRewriter.seed_conditioning(fgraph, is_query_target)
     ir_rewriter.rewrite(fgraph)
+    if rv_values:
+        # A caller-supplied rewriter may omit the inversion stage.
+        ConditioningRewriter.discard_bindings(fgraph)
 
     if raise_unsolved_queries:
         for node in fgraph.toposort():

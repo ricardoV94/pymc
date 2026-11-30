@@ -137,9 +137,6 @@ def test_measurable_make_vector_with_constant_input():
 
 
 @pytest.mark.parametrize("reverse", (False, True))
-@pytest.mark.xfail(
-    raises=NotImplementedError, reason="Composite queries with dependent operands are deferred"
-)
 def test_measurable_make_vector_interdependent(reverse):
     """Test that we can obtain a proper graph when stacked RVs depend on each other"""
     x = pt.random.normal(name="x")
@@ -182,9 +179,6 @@ def test_measurable_make_vector_interdependent(reverse):
 
 
 @pytest.mark.parametrize("reverse", (False, True))
-@pytest.mark.xfail(
-    raises=NotImplementedError, reason="Composite queries with dependent operands are deferred"
-)
 def test_measurable_join_interdependent(reverse):
     """Test that we can obtain a proper graph when stacked RVs depend on each other"""
     x = pt.random.normal(name="x")

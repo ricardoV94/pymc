@@ -51,6 +51,7 @@ from pytensor.tensor.random.rewriting import (
 )
 from pytensor.tensor.reshape import JoinDims, SplitDims, join_dims, split_dims
 from pytensor.tensor.rewriting.basic import elemwise_of
+from pytensor.tensor.shape import Reshape
 from pytensor.tensor.type import discrete_dtypes
 
 from pymc.logprob.abstract import (
@@ -68,13 +69,45 @@ from pymc.logprob.abstract import (
     get_support_axes,
 )
 from pymc.logprob.censoring import MeasurableRound
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.rewriting import (
+    inversion_rewrites_db,
+    logprob_query_rewrites_db,
+    measurable_ir_rewrites_db,
+)
 from pymc.logprob.utils import (
     check_potential_measurability,
     filter_measurable_variables,
     get_related_valued_nodes,
 )
 from pymc.pytensorf import get_symbolic_rv_shapes, resolve_shapes
+
+
+def split_joined_value(op: Join | MakeVector, components, value):
+    """Partition a joined or stacked value into its components."""
+    if isinstance(op, MakeVector):
+        return [value[i] for i in range(len(components))]
+    if len(components) == 1:
+        return [value]
+
+    axis = op.axis
+    sizes = [component.type.shape[axis] for component in components]
+    if None in sizes:
+        sizes = resolve_shapes([component.shape[axis] for component in components])
+    return pt.split(value, sizes, n_splits=len(components), axis=axis)
+
+
+@node_rewriter([Join, MakeVector])
+def invert_join(fgraph, node):
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    inputs = node.inputs
+    if value is None or len(set(inputs)) != len(inputs):
+        return None
+
+    parts = split_joined_value(node.op, inputs, value)
+    if ConditioningRewriter.has_stochastic_ancestor(parts):
+        return None
+    return dict(zip(inputs, parts, strict=True))
 
 
 class MeasurableMakeVector(MeasurableOp, MakeVector):
@@ -143,11 +176,7 @@ def measurable_stack_query(fgraph, node):
         return None
 
     components = expr.owner.inputs
-    if isinstance(op, MeasurableMakeVector):
-        values = [value[i] for i in range(len(components))]
-    else:
-        sizes = resolve_shapes([component.shape[op.axis] for component in components])
-        values = pt.split(value, sizes, n_splits=len(components), axis=op.axis)
+    values = split_joined_value(op, components, value)
 
     query = node.op
     results = [
@@ -161,6 +190,23 @@ def measurable_stack_query(fgraph, node):
     if op.axis in result_axes:
         return [pt.concatenate(results, axis=result_axes.index(op.axis))]
     return [pt.add(*results)]
+
+
+@node_rewriter([Split])
+def invert_split(fgraph, node):
+    parts = [ConditioningRewriter.conditioning_value(fgraph, out) for out in node.outputs]
+    if any(part is None for part in parts):
+        return None
+    inp, sizes = node.inputs
+    (sizes,) = resolve_shapes([sizes])
+    if ConditioningRewriter.has_stochastic_ancestor([sizes]):
+        return None
+    axis = node.op.axis
+    for i, part in enumerate(parts):
+        shape = [None] * part.ndim
+        shape[axis] = sizes[i]
+        parts[i] = pt.specify_shape(part, shape)
+    return {inp: pt.join(axis, *parts)}
 
 
 class MeasurableSplit(MeasurableOp, Split):
@@ -245,6 +291,37 @@ def measurable_split(fgraph, node):
     }
 
 
+def inverse_dimshuffle(op: DimShuffle, value):
+    """Undo a dimension shuffle on its value."""
+    order = tuple(
+        op.new_order.index(axis) if axis in op.new_order else "x" for axis in range(op.input_ndim)
+    )
+    return DimShuffle(input_ndim=len(op.new_order), new_order=order)(value)
+
+
+@node_rewriter([DimShuffle])
+def invert_dimshuffle(fgraph, node):
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    if value is None:
+        return None
+    [inp] = node.inputs
+    return {inp: inverse_dimshuffle(node.op, value)}
+
+
+@node_rewriter([Reshape])
+def invert_reshape(fgraph, node):
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    if value is None:
+        return None
+    inp = node.inputs[0]
+    [out] = node.outputs
+    input_shape, output_shape = resolve_shapes([inp.shape, out.shape])
+    if ConditioningRewriter.has_stochastic_ancestor([input_shape, output_shape]):
+        return None
+    value = pt.specify_shape(value, tuple(output_shape))
+    return {inp: value.reshape(input_shape, ndim=inp.ndim)}
+
+
 class MeasurableDimShuffle(MeasurableOp, DimShuffle):
     """A placeholder used to specify a log-likelihood for a dimshuffle sub-graph."""
 
@@ -256,10 +333,6 @@ class MeasurableDimShuffle(MeasurableOp, DimShuffle):
         self.measure_kind = measure_kind
         self.supp_axes = tuple(
             i for i, axis in enumerate(self.new_order) if axis in input_supp_axes
-        )
-        self.value_order = tuple(
-            self.new_order.index(axis) if axis in self.new_order else "x"
-            for axis in range(input_ndim)
         )
 
     def __str__(self):
@@ -275,7 +348,7 @@ def measurable_dimshuffle_query(fgraph, node):
         case _:
             return None
 
-    value = DimShuffle(input_ndim=expr.ndim, new_order=op.value_order)(value)
+    value = inverse_dimshuffle(op, value)
     result_axes = node.op.result_axes(base_var.ndim, op.input_supp_axes)
     result_order = tuple(
         "x" if axis == "x" else result_axes.index(axis)
@@ -723,3 +796,8 @@ measurable_ir_rewrites_db.register(
     "basic",
     "tensor",
 )
+
+inversion_rewrites_db.register("invert_join", invert_join, "basic", "tensor")
+inversion_rewrites_db.register("invert_split", invert_split, "basic", "tensor")
+inversion_rewrites_db.register("invert_dimshuffle", invert_dimshuffle, "basic", "tensor")
+inversion_rewrites_db.register("invert_reshape", invert_reshape, "basic", "tensor")

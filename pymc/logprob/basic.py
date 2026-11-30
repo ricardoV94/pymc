@@ -288,7 +288,7 @@ def logcdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variabl
         return _logcdf_helper(rv, value)
     except NotImplementedError:
         # Try to rewrite rv
-        [expr] = rewrite_logprob_queries([logcdf_query(rv, value)], {rv: value})
+        [expr] = rewrite_logprob_queries([logcdf_query(rv, value)], {})
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
         return expr
@@ -349,7 +349,7 @@ def logccdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variab
         return _logccdf_helper(rv, value)
     except NotImplementedError:
         # Try to rewrite rv
-        [expr] = rewrite_logprob_queries([logccdf_query(rv, value)], {rv: value})
+        [expr] = rewrite_logprob_queries([logccdf_query(rv, value)], {})
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
         return expr
@@ -428,7 +428,7 @@ def icdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variable:
         return _icdf_helper(rv, value)
     except NotImplementedError:
         # Try to rewrite rv
-        [expr] = rewrite_logprob_queries([icdf_query(rv, value)], {rv: value})
+        [expr] = rewrite_logprob_queries([icdf_query(rv, value)], {})
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
         return expr

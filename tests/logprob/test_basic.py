@@ -512,9 +512,6 @@ def test_broadcasted_logp_does_not_reference_rv():
     assert_no_rvs(m.logp())
 
 
-@pytest.mark.xfail(
-    raises=AssertionError, reason="Conditioning on values recovered by inversion is deferred"
-)
 def test_branching_and_invertibility():
     # Test that logprob inference can handle indepedent multi-output chains and conditioning on inverted values
     x = pt.random.normal(scale=[2, 3], size=2)
@@ -541,10 +538,6 @@ def test_branching_and_invertibility():
     np.testing.assert_allclose(z_logp, stats.norm.logpdf(z_test, loc=[y1_exp_test, y2_log_test]))
 
 
-@pytest.mark.xfail(
-    raises=NotImplementedError,
-    reason="Inverting a valued transform to resolve another transform is deferred",
-)
 def test_transform_conditioning_on_inverted_value():
     base_rv = pt.random.normal()
     x = pt.exp(base_rv)
@@ -706,32 +699,23 @@ class TestTransformedConditionalLogp:
                     reason="The POC branch has disabled i0e for VonMises logp", raises=NameError
                 ),
             ),
-            pytest.param(
+            (
                 pt.random.dirichlet,
                 (np.array([0.7, 0.3]),),
                 lambda alpha: stats.dirichlet(alpha),
                 (),
-                marks=pytest.mark.xfail(
-                    reason="The prototype does not infer the query result rank"
-                ),
             ),
-            pytest.param(
+            (
                 pt.random.dirichlet,
                 (np.array([[0.7, 0.3], [0.9, 0.1]]),),
                 lambda alpha: DirichletScipyDist(alpha),
                 None,
-                marks=pytest.mark.xfail(
-                    reason="The prototype does not infer the query result rank"
-                ),
             ),
-            pytest.param(
+            (
                 pt.random.dirichlet,
                 (np.array([0.3, 0.7]),),
                 lambda alpha: DirichletScipyDist(alpha),
                 (3, 2),
-                marks=pytest.mark.xfail(
-                    reason="The prototype does not infer the query result rank"
-                ),
             ),
         ],
     )
