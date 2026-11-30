@@ -929,7 +929,6 @@ class TestTransformedConditionalLogp:
 
     @pytest.mark.parametrize("transform_x", (True, False))
     @pytest.mark.parametrize("transform_y", (True, False))
-    @pytest.mark.xfail(reason="Joint queries across multiple outputs of the same Op are deferred")
     def test_value_transform_multiout_op(self, transform_x, transform_y, multiout_measurable_op):
         x, y = multiout_measurable_op(1, 2)
         x.name = "x"

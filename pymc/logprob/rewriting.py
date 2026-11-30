@@ -55,6 +55,7 @@ from pytensor.graph.traversal import ancestors
 from pytensor.tensor.basic import Alloc
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.random.rewriting import local_subtensor_rv_lift
+from pytensor.tensor.random.type import RandomType
 from pytensor.tensor.rewriting.basic import register_canonicalize
 from pytensor.tensor.rewriting.math import local_exp_over_1_plus_exp
 from pytensor.tensor.rewriting.shape import ShapeOptimizer
@@ -234,10 +235,25 @@ def materialize_rv_queries(fgraph, node):
     if not isinstance(rv.owner_op, MeasurableOp):
         return None
 
+    queries = [node]
     try:
         match node.op:
             case LogprobQuery():
-                result = _logprob_helper(rv, value, **fgraph.logprob_kwargs)
+                outputs = [out for out in rv.owner.outputs if not isinstance(out.type, RandomType)]
+                if len(outputs) > 1:
+                    # Query peeling has finished, so all sibling observations are visible here.
+                    queries = []
+                    for out in outputs:
+                        clients = [
+                            client
+                            for client, index in fgraph.clients[out]
+                            if index == 0 and isinstance(client.op, LogprobQuery)
+                        ]
+                        if len(clients) != 1:
+                            return None
+                        queries.extend(clients)
+                values = [query.inputs[1] for query in queries]
+                result = _logprob_helper(outputs[0], *values, **fgraph.logprob_kwargs)
             case LogCDFQuery():
                 result = _logcdf_helper(rv, value)
             case LogCCDFQuery():
@@ -249,15 +265,22 @@ def materialize_rv_queries(fgraph, node):
     except NotImplementedError:
         return None
 
-    [query] = node.outputs
-    if isinstance(result, tuple | list):
+    if not isinstance(result, tuple | list):
+        result = [result]
+    elif len(queries) == 1:
         return None
-    if isinstance(node.op.result_type, TensorType):
-        result = query.type.filter_variable(result.astype(query.dtype))
-    elif not query.type.is_super(result.type):
+    if len(result) != len(queries):
         return None
 
-    return [result]
+    replacements = {}
+    for query, term in zip(queries, result, strict=True):
+        [output] = query.outputs
+        if isinstance(query.op.result_type, TensorType):
+            term = output.type.filter_variable(term.astype(output.dtype))
+        elif not output.type.is_super(term.type):
+            return None
+        replacements[output] = term
+    return replacements
 
 
 final_ir_rewrites_db.register("materialize_rv_queries", materialize_rv_queries, "basic")

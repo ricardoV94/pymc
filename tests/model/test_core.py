@@ -1844,7 +1844,6 @@ class TestImputationMissingData:
             m_unobs.compile_logp(jacobian=False)({"x_simplex__": inp_vals}) * 2,
         )
 
-    @pytest.mark.xfail(reason="Joint queries for partially observed multivariate RVs are deferred")
     def test_missing_multivariate_unseparable(self):
         with pm.Model() as m_miss:
             with pytest.warns(ImputationWarning):
@@ -1920,7 +1919,6 @@ class TestImputationMissingData:
                 x = pm.Normal("x", observed=data, dims=("observed",))
         assert model.named_vars_to_dims == {"x": ("observed",)}
 
-    @pytest.mark.xfail(reason="Joint queries for partially observed symbolic RVs are deferred")
     def test_symbolic_random_variable(self):
         data = np.array([np.nan] * 3 + [0] * 7)
         with pm.Model() as model:
@@ -1954,7 +1952,6 @@ class TestImputationMissingData:
                 )
         m.check_start_vals(m.initial_point())
 
-    @pytest.mark.xfail(reason="Joint queries for partially observed RVs are deferred")
     def test_coordinates(self):
         # Regression test for https://github.com/pymc-devs/pymc/issues/7304
 
