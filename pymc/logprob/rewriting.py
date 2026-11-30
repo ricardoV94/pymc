@@ -46,6 +46,7 @@ from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting.basic import (
     GraphRewriter,
+    SequentialGraphRewriter,
     node_rewriter,
     out2in,
 )
@@ -88,6 +89,7 @@ from pymc.logprob.abstract import (
     _logprob_helper,
     valued_rv as legacy_valued_rv,
 )
+from pymc.logprob.conditioning import ConditioningRewriter, valued_rv
 from pymc.logprob.utils import DiracDelta
 from pymc.pytensorf import toposort_replace
 
@@ -151,7 +153,20 @@ def local_lift_DiracDelta(fgraph, node):
 logprob_rewrites_basic_query = RewriteDatabaseQuery(include=["basic"])
 logprob_rewrites_cleanup_query = RewriteDatabaseQuery(include=["cleanup"])
 
-logprob_rewrites_db = SequenceDB()
+
+def is_query_target(edge):
+    client, idx = edge
+    return idx == 0 and isinstance(client.op, AbstractLogprobQuery)
+
+
+def logprob_rewrite_failure(exc, pipeline, rewriter):
+    """Propagate conditioning errors from the rewrite sequence."""
+    if isinstance(rewriter, ConditioningRewriter):
+        raise exc
+    SequentialGraphRewriter.warn(exc, pipeline, rewriter)
+
+
+logprob_rewrites_db = SequenceDB(failure_callback=logprob_rewrite_failure)
 logprob_rewrites_db.name = "logprob_rewrites_db"
 
 early_measurable_ir_rewrites_db = LocalGroupDB()
@@ -202,6 +217,16 @@ logprob_rewrites_db.register(
     "basic",
     position=1,
 )
+
+algebraic_rewrites_db = EquilibriumDB()
+logprob_rewrites_db.register("algebraic_rewrites", algebraic_rewrites_db, "basic", position=1.1)
+register_algebraic = partial(_register_logprob_rewrite, algebraic_rewrites_db)
+
+inversion_rewrites_db = EquilibriumDB(
+    eq_rewriter_class=partial(ConditioningRewriter, is_protected_edge=is_query_target)
+)
+logprob_rewrites_db.register("conditioning_inversion", inversion_rewrites_db, "basic", position=1.2)
+register_inversion = partial(_register_logprob_rewrite, inversion_rewrites_db)
 
 # These rewrites convert un-measurable variables into their measurable forms,
 # but they need to be reapplied, because some of the measurable forms require
@@ -334,6 +359,69 @@ def remove_DiracDelta(fgraph, node):
     r"""Remove `DiracDelta`\s."""
     dd_val = node.inputs[0]
     return [dd_val]
+
+
+def rewrite_logprob_queries(
+    queries: Sequence[Variable],
+    rv_values: dict[Variable, Variable],
+    ir_rewriter: GraphRewriter | None = None,
+    raise_unsolved_queries: bool = True,
+    **kwargs,
+) -> list[Variable]:
+    """Rewrite probability queries and restore their supplied value graphs."""
+    query_nodes = [var.owner for var in queries if isinstance(var.owner_op, AbstractLogprobQuery)]
+    # Temporary outputs carry each observation through normalization and inversion.
+    outputs = [*queries, *(valued_rv(rv, value) for rv, value in rv_values.items())]
+    cloned_values = {}
+    for value in rv_values.values():
+        if value in cloned_values:
+            raise ValueError(
+                f"Multiple random variables are bound to the same value variable {value}"
+            )
+        cloned_values[value] = value.clone()
+    for node in query_nodes:
+        value = node.inputs[1]
+        if value not in cloned_values:
+            cloned_values[value] = value.clone()
+    memo = cloned_values.copy()
+    inputs = [
+        var
+        for var in ancestors(outputs, blockers=cloned_values)
+        if not isinstance(var, AtomicVariable) and (var.owner is None or var in cloned_values)
+    ]
+    fgraph = FunctionGraph(inputs, outputs, copy_inputs=False, copy_orphans=False, memo=memo)
+    fgraph.logprob_kwargs = kwargs
+    if ir_rewriter is None:
+        ir_rewriter = logprob_rewrites_db.query(logprob_rewrites_basic_query)
+
+    if rv_values:
+        ConditioningRewriter.seed_conditioning(fgraph, is_query_target)
+    ir_rewriter.rewrite(fgraph)
+    if rv_values:
+        # A caller-supplied rewriter may omit the inversion stage.
+        ConditioningRewriter.discard_bindings(fgraph)
+
+    if raise_unsolved_queries:
+        for node in fgraph.toposort():
+            if not isinstance(node.op, AbstractLogprobQuery):
+                continue
+            rv, value = node.inputs
+            if isinstance(node.op, LogprobQuery):
+                raise NotImplementedError(
+                    f"Logprob method not implemented for {rv.owner_op}. "
+                    f"The logprob terms of the following value variables could not be derived: {{{value}}}"
+                )
+            measure = (
+                "Inverse CDF"
+                if isinstance(node.op, ICDFQuery)
+                else type(node.op).__name__.removesuffix("Query")
+            )
+            raise NotImplementedError(f"{measure} method not implemented for {rv.owner_op}")
+
+    fgraph.replace_all(
+        ((clone, value) for value, clone in cloned_values.items()), import_missing=True
+    )
+    return fgraph.outputs
 
 
 # Rewrites that remove IR Ops
