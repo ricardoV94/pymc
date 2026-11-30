@@ -221,6 +221,9 @@ def test_affine_log_transform_rv():
 
 
 @pytest.mark.parametrize("reverse", (False, True))
+@pytest.mark.xfail(
+    raises=NotImplementedError, reason="Composite queries with dependent operands are deferred"
+)
 def test_affine_join_interdependent(reverse):
     x = pt.random.normal(name="x")
     y_rvs = []
@@ -266,6 +269,9 @@ def test_affine_join_interdependent(reverse):
     )
 
 
+@pytest.mark.xfail(
+    raises=NotImplementedError, reason="Composite queries with dependent operands are deferred"
+)
 def test_exp_of_interdependent_join_logp():
     a = pt.exp(pt.random.normal(size=1))
     b = a + pt.random.beta(3, 1, size=1)

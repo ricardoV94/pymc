@@ -137,6 +137,9 @@ def test_measurable_make_vector_with_constant_input():
 
 
 @pytest.mark.parametrize("reverse", (False, True))
+@pytest.mark.xfail(
+    raises=NotImplementedError, reason="Composite queries with dependent operands are deferred"
+)
 def test_measurable_make_vector_interdependent(reverse):
     """Test that we can obtain a proper graph when stacked RVs depend on each other"""
     x = pt.random.normal(name="x")
@@ -179,6 +182,9 @@ def test_measurable_make_vector_interdependent(reverse):
 
 
 @pytest.mark.parametrize("reverse", (False, True))
+@pytest.mark.xfail(
+    raises=NotImplementedError, reason="Composite queries with dependent operands are deferred"
+)
 def test_measurable_join_interdependent(reverse):
     """Test that we can obtain a proper graph when stacked RVs depend on each other"""
     x = pt.random.normal(name="x")
@@ -305,11 +311,11 @@ def test_measurable_join_univariate(size1, size2, axis, concatenate):
 @pytest.mark.parametrize(
     "size1, supp_size1, size2, supp_size2, axis, concatenate, logp_axis",
     [
-        (None, 2, None, 2, 0, True, 0),
-        (None, 2, None, 2, -1, True, 0),
+        (None, 2, None, 2, 0, True, None),
+        (None, 2, None, 2, -1, True, None),
         ((5,), 2, (3,), 2, 0, True, 0),
         ((5,), 2, (3,), 2, -2, True, 0),
-        ((2,), 5, (2,), 3, 1, True, 0),
+        ((2,), 5, (2,), 3, 1, True, None),
         ((5, 6), 10, (5, 1), 10, 1, True, 1),
         ((5, 6), 10, (5, 1), 10, -2, True, 1),
         ((2,), 5, (2,), 5, 0, False, 0),
@@ -337,11 +343,10 @@ def test_measurable_join_multivariate(
     y_logp = logp(y_rv, y_vv)
     assert_no_rvs(y_logp)
 
-    base_logps = [
-        pt.atleast_1d(logp)
-        for logp in conditional_logp({base1_rv: base1_vv, base2_rv: base2_vv}).values()
-    ]
-    if concatenate:
+    base_logps = list(conditional_logp({base1_rv: base1_vv, base2_rv: base2_vv}).values())
+    if logp_axis is None:
+        expected_logp = pt.add(*base_logps)
+    elif concatenate:
         expected_logp = pt.concatenate(base_logps, axis=logp_axis)
     else:
         expected_logp = pt.stack(base_logps, axis=logp_axis)
@@ -364,7 +369,7 @@ def test_join_mixed_ndim_supp():
     y_rv = pt.concatenate((base1_rv, base2_rv), axis=0)
 
     y_vv = y_rv.clone()
-    with pytest.raises(ValueError, match="Joined logps have different number of dimensions"):
+    with pytest.raises(NotImplementedError, match="could not be derived"):
         logp(y_rv, y_vv)
 
 

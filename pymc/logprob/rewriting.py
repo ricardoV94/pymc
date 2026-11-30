@@ -73,7 +73,6 @@ from pymc.logprob.abstract import (
     LogCDFQuery,
     LogprobQuery,
     MeasurableOp,
-    PromisedValuedRV,
     ValuedRV,
     _icdf_helper,
     _logccdf_helper,
@@ -90,19 +89,6 @@ subtensor_ops = (AdvancedSubtensor, Subtensor)
 def local_remove_valued_rv(fgraph, node):
     rv = node.inputs[0]
     return [rv]
-
-
-@node_rewriter([PromisedValuedRV])
-def local_remove_promised_value_rv(fgraph, node):
-    rv = node.inputs[0]
-    return [rv]
-
-
-def remove_promised_valued_rvs(outputs):
-    fgraph = FunctionGraph(outputs=outputs, clone=False)
-    rewrite = out2in(local_remove_promised_value_rv)
-    rewrite.apply(fgraph)
-    return fgraph.outputs
 
 
 @register_canonicalize
@@ -277,9 +263,6 @@ def materialize_rv_queries(fgraph, node):
 final_ir_rewrites_db.register("materialize_rv_queries", materialize_rv_queries, "basic")
 final_ir_rewrites_db.register("remove_DiracDelta", remove_DiracDelta, "basic", "cleanup")
 final_ir_rewrites_db.register("local_remove_valued_rv", local_remove_valued_rv, "basic", "cleanup")
-final_ir_rewrites_db.register(
-    "local_remove_promised_value_rv", local_remove_promised_value_rv, "basic", "cleanup"
-)
 
 
 def rewrite_logprob_queries(

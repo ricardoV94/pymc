@@ -66,7 +66,6 @@ from pytensor.tensor.variable import TensorVariable
 from pymc.logprob.abstract import (
     MeasurableElemwise,
     MeasurableOp,
-    PromisedValuedRV,
     _logprob,
     _logprob_helper,
     valued_rv,
@@ -250,11 +249,6 @@ def get_stack_mixture_vars(
         join_axis = joined_rvs.owner.op.axis
         mixture_rvs = joined_rvs.owner.inputs
 
-    # Join and MakeVector can introduce PromisedValuedRV to prevent losing interdependencies
-    mixture_rvs = [
-        rv.owner.inputs[0] if rv.owner and isinstance(rv.owner.op, PromisedValuedRV) else rv
-        for rv in mixture_rvs
-    ]
     return mixture_rvs, join_axis
 
 

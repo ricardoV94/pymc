@@ -321,54 +321,6 @@ class ValuedRV(Op):
 valued_rv = ValuedRV()
 
 
-class PromisedValuedRV(Op):
-    r"""Marks a variable as being promised a valued variable that will only be assigned by the logprob method.
-
-    Some measurable RVs like Join/MakeVector can combine multiple, potentially interdependent, RVs into a single
-    composite valued node. Only in the logp function is this value split and sent to each component,
-    but we still want to achieve the same goals that ValuedRVs achieve during the IR rewrites.
-
-    Here is an example analogous to the one described in the docstrings of ValuedRV:
-
-    ```python
-    a_base = pt.random.normal()
-    a = a_base * 5
-    b = pt.random.normal(a * 8)
-    ab = pt.stack([a, b])
-    ab_value = pt.vector(shape=(2,))
-
-    logp(ab, ab_value)
-    ```
-
-    The density of `ab[2]` (that is `b`) depends on `ab_value[1]` and `ab_value[0] * 8`, but this is not apparent
-    in the IR representation because the values of `a` and `b` are merged together, and will only be split by the logp
-    function (see why next). For the time being we introduce a PromisedValue to isolate the graphs of a and b, and
-    freezing the dependency of `b` on `a` (not `a_base`).
-
-    Now why use a new Op and not just ValuedRV? Just for convenience! In the end we still want a function from
-    `ab_value` to `stack([logp(a), logp(b | a)])`, and if we split the values ahead of time we wouldn't know how to
-    stack them later (or even know that we were supposed to).
-
-    One final point, while this achieves the same goal as introducing ValuedRVs, it already constitutes a form of inference
-    (knowing how/when to measure Join/MakeVectors), so we have to do it as an IR rewrite. However, we have to do it
-    before any other rewrites, so you'll see that the related rewrites are registered in `early_measurable_ir_rewrites_db`.
-
-    """
-
-    def make_node(self, rv):
-        assert isinstance(rv, Variable)
-        return Apply(self, [rv], [rv.type(name=rv.name)])
-
-    def perform(self, node, inputs, out):
-        raise NotImplementedError("PromisedValuedRV should not be present in the final graph!")
-
-    def infer_shape(self, node, input_shapes):
-        return [input_shapes[0]]
-
-
-promised_valued_rv = PromisedValuedRV()
-
-
 class UnknownLogprobType(Type):
     """A probability query whose result dtype and rank have yet to be determined."""
 
