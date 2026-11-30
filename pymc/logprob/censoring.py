@@ -64,18 +64,24 @@ from pytensor.tensor.math import (
     trunc,
 )
 from pytensor.tensor.random.op import RandomVariable
+from pytensor.tensor.type import discrete_dtypes
 from pytensor.tensor.variable import TensorConstant
 
 from pymc.logprob.abstract import (
+    AbstractLogprobQuery,
+    ICDFQuery,
+    LogCCDFQuery,
+    LogCDFQuery,
+    LogprobQuery,
     MeasurableElemwise,
-    _icdf,
-    _icdf_helper,
-    _logccdf_helper,
+    MeasureKind,
     _logcdf,
-    _logcdf_helper,
     _logprob,
+    get_measure_kind,
+    logccdf_query,
+    logcdf_query,
 )
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
 from pymc.logprob.utils import (
     CheckParameterValue,
     check_potential_measurability,
@@ -87,10 +93,15 @@ class MeasurableClip(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a clipped RV sub-graph.
 
     A bound that is the clipped variable itself marks that side as unbounded, which is
-    what the logprob methods read it back as.
+    what the query rewrite reads back.
     """
 
     valid_scalar_types = (Clip,)
+    __props__ = (*MeasurableElemwise.__props__, "measure_kind")
+
+    def __init__(self, *, measure_kind):
+        self.measure_kind = measure_kind
+        super().__init__(scalar_clip)
 
 
 @node_rewriter(tracks=[clip])
@@ -133,6 +144,12 @@ def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVari
             )
         base_var = inner_base
 
+    measure_kind = get_measure_kind(base_var.owner_op)
+    if measure_kind is MeasureKind.CONTINUOUS and (
+        lower_bound is not None or upper_bound is not None
+    ):
+        measure_kind = MeasureKind.MIXED
+
     # The variable itself is used as the unbounded sentinel because, unlike +-inf
     # constants, it does not upcast discrete variables
     if lower_bound is None:
@@ -140,13 +157,10 @@ def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVari
     if upper_bound is None:
         upper_bound = base_var
 
-    clipped_rv = (
-        MeasurableClip(scalar_clip).make_node(base_var, lower_bound, upper_bound).outputs[0]
-    )
+    clipped_rv = MeasurableClip(measure_kind=measure_kind)(base_var, lower_bound, upper_bound)
     # Dropping an infinite bound also drops the upcast it forced on the original clip,
     # which must be restored for the replacement to be type-compatible.
-    # The cast is left plain so that `find_measurable_casts` is the one to claim it:
-    # a discrete base hidden behind a float cast is only measurable when directly valued
+    # Let the Cast rewrite carry the clipped variable's measure through the upcast.
     out_dtype = node.outputs[0].type.dtype
     if clipped_rv.type.dtype != out_dtype:
         clipped_rv = pt.cast(clipped_rv, out_dtype)
@@ -195,103 +209,74 @@ measurable_ir_rewrites_db.register(
 )
 
 
-@_logprob.register(MeasurableClip)
-def clip_logprob(op, values, base_rv, lower_bound, upper_bound, **kwargs):
-    r"""Logprob of a clipped censored distribution.
+@node_rewriter([AbstractLogprobQuery])
+def measurable_clip_query(fgraph, node):
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case MeasurableClip(), base_rv, lower_bound, upper_bound:
+            pass
+        case _:
+            return None
 
-    The probability is given by
-    .. math::
-        \begin{cases}
-            0 & \text{for } x < lower, \\
-            \text{CDF}(lower, dist) & \text{for } x = lower, \\
-            \text{P}(x, dist) & \text{for } lower < x < upper, \\
-            1-\text{CDF}(upper, dist) & \text {for} x = upper, \\
-            0 & \text{for } x > upper,
-        \end{cases}
+    has_lower = lower_bound is not base_rv
+    has_upper = upper_bound is not base_rv
+    query = node.op
+    if isinstance(query, LogCCDFQuery):
+        cdf_query = LogCDFQuery(query.result_type)
+        return [pt.log1mexp(cdf_query.with_inferred_result_type(expr, value, ()))]
 
-    """
-    (value,) = values
+    if (
+        isinstance(query, ICDFQuery)
+        and query.result_type is None
+        and base_rv.dtype in discrete_dtypes
+    ):
+        # Discrete quantiles can return NaN for invalid probabilities.
+        query = ICDFQuery(base_rv.type.clone(dtype=pytensor.config.floatX))
 
-    base_rv_op = base_rv.owner.op
-    base_rv_inputs = base_rv.owner.inputs
+    result = query.with_inferred_result_type(base_rv, value, ())
 
-    logprob = _logprob(base_rv_op, (value,), *base_rv_inputs, **kwargs)
-    logcdf = _logcdf(base_rv_op, value, *base_rv_inputs)
+    if isinstance(query, LogprobQuery):
+        # Clipping pools the tails into point masses at the bounds.
+        if has_upper:
+            measure_kind = get_measure_kind(base_rv.owner_op)
+            if measure_kind is None:
+                return None
+            upper_mass = logccdf_query.with_inferred_result_type(base_rv, value, ())
+            if measure_kind is MeasureKind.DISCRETE:
+                upper_mass = pt.logaddexp(upper_mass, result)
+            result = pt.switch(
+                pt.eq(value, upper_bound),
+                upper_mass,
+                pt.switch(pt.gt(value, upper_bound), -np.inf, result),
+            )
+        if has_lower:
+            lower_mass = logcdf_query.with_inferred_result_type(base_rv, value, ())
+            result = pt.switch(
+                pt.eq(value, lower_bound),
+                lower_mass,
+                pt.switch(pt.lt(value, lower_bound), -np.inf, result),
+            )
+    elif isinstance(query, ICDFQuery):
+        if has_lower:
+            result = pt.maximum(result, lower_bound)
+        if has_upper:
+            result = pt.minimum(result, upper_bound)
+    else:
+        if has_upper:
+            result = pt.switch(pt.ge(value, upper_bound), 0.0, result)
+        if has_lower:
+            result = pt.switch(pt.lt(value, lower_bound), -np.inf, result)
 
-    if base_rv_op.name:
-        logprob.name = f"{base_rv_op}_logprob"
-        logcdf.name = f"{base_rv_op}_logcdf"
-
-    if upper_bound is not base_rv:
-        logccdf = _logccdf_helper(base_rv, value)
-
-        # For right clipped discrete RVs, we need to add an extra term
-        # corresponding to the pmf at the upper bound
-        if base_rv.dtype.startswith("int"):
-            logccdf = pt.logaddexp(logccdf, logprob)
-
-        logprob = pt.switch(
-            pt.eq(value, upper_bound),
-            logccdf,
-            pt.switch(pt.gt(value, upper_bound), -np.inf, logprob),
+    if has_lower and has_upper:
+        result = CheckParameterValue("lower_bound <= upper_bound")(
+            result, pt.all(pt.le(lower_bound, upper_bound))
         )
-    if lower_bound is not base_rv:
-        logprob = pt.switch(
-            pt.eq(value, lower_bound),
-            logcdf,
-            pt.switch(pt.lt(value, lower_bound), -np.inf, logprob),
-        )
-
-    if lower_bound is not base_rv and upper_bound is not base_rv:
-        logprob = CheckParameterValue("lower_bound <= upper_bound")(
-            logprob, pt.all(pt.le(lower_bound, upper_bound))
-        )
-
-    return logprob
+    return [result]
 
 
-@_logcdf.register(MeasurableClip)
-def clip_logcdf(op, value, base_rv, lower_bound, upper_bound):
-    r"""Log-CDF of a clipped censored distribution.
-
-    .. math::
-        \begin{cases}
-            0 & \text{for } x < lower, \\
-            \text{CDF}(x, dist) & \text{for } lower <= x < upper, \\
-            1 & \text{for } x >= upper,
-        \end{cases}
-    """
-    logcdf = _logcdf_helper(base_rv, value)
-
-    if upper_bound is not base_rv:
-        logcdf = pt.switch(pt.ge(value, upper_bound), 0.0, logcdf)
-    if lower_bound is not base_rv:
-        logcdf = pt.switch(pt.lt(value, lower_bound), -np.inf, logcdf)
-
-    if lower_bound is not base_rv and upper_bound is not base_rv:
-        logcdf = CheckParameterValue("lower_bound <= upper_bound")(
-            logcdf, pt.all(pt.le(lower_bound, upper_bound))
-        )
-
-    return logcdf
-
-
-@_icdf.register(MeasurableClip)
-def clip_icdf(op, value, base_rv, lower_bound, upper_bound):
-    # The point masses at the bounds absorb the respective tail quantiles
-    icdf = _icdf_helper(base_rv, value)
-
-    if lower_bound is not base_rv:
-        icdf = pt.maximum(icdf, lower_bound)
-    if upper_bound is not base_rv:
-        icdf = pt.minimum(icdf, upper_bound)
-
-    if lower_bound is not base_rv and upper_bound is not base_rv:
-        icdf = CheckParameterValue("lower_bound <= upper_bound")(
-            icdf, pt.all(pt.le(lower_bound, upper_bound))
-        )
-
-    return icdf
+logprob_query_rewrites_db.register(
+    "measurable_clip_query", measurable_clip_query, "basic", "censoring"
+)
 
 
 class MeasurableRound(MeasurableElemwise):

@@ -91,6 +91,12 @@ def test_discrete_rv_clip():
     assert np.isclose(logp_fn(2), ref_scipy.logpmf(2))
 
 
+def test_clip_discrete_float_cast():
+    base_rv = pt.cast(pt.random.poisson(2), "float64")
+    rv = pt.clip(base_rv, 1.0, 4.0)
+    np.testing.assert_allclose(logp(rv, 4.0).eval(), st.poisson(2).logsf(3))
+
+
 def test_one_sided_clip():
     x_rv = pt.random.normal(0, 1)
     lb_cens_x_rv = pt.clip(x_rv, -1, x_rv)
@@ -303,7 +309,6 @@ def test_rounding(rounding_op):
 
 
 @pytest.mark.parametrize("rounding_op", (pt.floor, pt.ceil, pt.trunc))
-@pytest.mark.xfail(reason="Rounding and casts of a discrete RV need a query rewrite")
 def test_rounding_discrete_base(rounding_op):
     # A variable that already sits on the integers is only upcast by the rounding, so
     # its own logprob applies unchanged (`pt.round` rejects integer inputs outright)

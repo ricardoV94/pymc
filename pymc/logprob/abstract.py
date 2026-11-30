@@ -41,6 +41,7 @@ from collections.abc import Sequence
 from enum import Enum, auto
 from functools import singledispatch
 
+from pytensor import config
 from pytensor.graph import Apply, Op, Variable
 from pytensor.graph.type import Type
 from pytensor.graph.utils import MetaType
@@ -394,17 +395,8 @@ unknown_logprob_type = UnknownLogprobType()
 class AbstractLogprobQuery(Op):
     """A probability query on an expression and a value."""
 
-    def make_node(self, expr, value):
-        logprob_var = expr.type()  # FIXME: Infer the query result type.
-        return Apply(self, [expr, value], [logprob_var])
-
-    def perform(self, node, inputs, output_storage):
-        raise NotImplementedError("Probability queries must be resolved before evaluation")
-
-
-class LogprobQuery(AbstractLogprobQuery):
     __props__ = ("result_type",)
-    __str__ = AbstractLogprobQuery.__str__
+    __str__ = Op.__str__
 
     def __init__(self, result_type=None):
         self.result_type = result_type
@@ -413,16 +405,31 @@ class LogprobQuery(AbstractLogprobQuery):
         result_type = unknown_logprob_type if self.result_type is None else self.result_type
         return Apply(self, [expr, value], [result_type()])
 
-    @classmethod
-    def for_factor(cls, expr, value, supp_axes):
-        """Make a concrete query from a known support layout."""
+    def perform(self, node, inputs, output_storage):
+        raise NotImplementedError("Probability queries must be resolved before evaluation")
+
+    def result_axes(self, ndim, supp_axes):
+        """Return the expression axes retained in the query result."""
+        return tuple(axis for axis in range(ndim) if axis not in supp_axes)
+
+    def result_dtype(self, expr):
+        return expr.dtype if expr.dtype in float_dtypes else config.floatX
+
+    def with_inferred_result_type(self, expr, value, supp_axes):
+        """Build a query with a concrete result type from the known support axes."""
+        axes = self.result_axes(expr.ndim, supp_axes)
         dims = zip(expr.type.shape, value.type.shape, strict=True)
         shape = tuple(
             broadcast_static_dim_lengths(lengths)
             for axis, lengths in enumerate(dims)
-            if axis not in supp_axes
+            if axis in axes
         )
-        return cls(TensorType("float64", shape=shape))(expr, value)
+        dtype = self.result_type.dtype if self.result_type is not None else self.result_dtype(expr)
+        return type(self)(TensorType(dtype, shape=shape))(expr, value)
+
+
+class LogprobQuery(AbstractLogprobQuery):
+    pass
 
 
 class LogCDFQuery(AbstractLogprobQuery):
@@ -434,7 +441,11 @@ class LogCCDFQuery(AbstractLogprobQuery):
 
 
 class ICDFQuery(AbstractLogprobQuery):
-    pass
+    def result_axes(self, ndim, supp_axes):
+        return tuple(range(ndim))
+
+    def result_dtype(self, expr):
+        return expr.dtype
 
 
 logprob_query = LogprobQuery()

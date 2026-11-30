@@ -47,7 +47,7 @@ from scipy import stats as st
 
 import pymc as pm
 
-from pymc.logprob.basic import conditional_logp, icdf, logcdf, logp
+from pymc.logprob.basic import conditional_logp, icdf, logccdf, logcdf, logp
 from pymc.logprob.rewriting import logprob_rewrites_db
 from pymc.testing import assert_no_rvs
 
@@ -439,6 +439,24 @@ def test_measurable_dimshuffle(ds_order, multivariate):
     np.testing.assert_array_equal(ref_logp_fn(base_test_value), ds_logp_fn(ds_test_value))
 
 
+def test_measurable_dimshuffle_cdf():
+    mu = np.arange(6, dtype=pytensor.config.floatX).reshape(2, 3)
+    base_rv = pt.random.normal(mu)
+    rv = (2 + pt.exp(base_rv)).dimshuffle(1, "x", 0)
+    value = rv.type()
+    cdf_fn = pytensor.function([value], [logcdf(rv, value), logccdf(rv, value)])
+    icdf_fn = pytensor.function([value], icdf(rv, value))
+
+    shuffled_mu = mu.T[:, None, :]
+    actual_cdf, actual_ccdf = cdf_fn(2 + np.exp(shuffled_mu + 0.5))
+    np.testing.assert_allclose(actual_cdf, st.norm.logcdf(0.5), rtol=1e-6)
+    np.testing.assert_allclose(actual_ccdf, st.norm.logsf(0.5), rtol=1e-6)
+    quantile = np.full((3, 1, 2), 0.7, dtype=pytensor.config.floatX)
+    np.testing.assert_allclose(
+        icdf_fn(quantile), 2 + np.exp(shuffled_mu + st.norm.ppf(0.7)), rtol=1e-6
+    )
+
+
 def test_unmeasurable_dimshuffles():
     # Test that graphs with DimShuffles that cannot be lifted/merged fail
 
@@ -692,7 +710,6 @@ def test_broadcast_not_measurable_behind_other_ops():
 
 
 class TestMeasurableCast:
-    @pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
     def test_float_to_float(self):
         y = pt.cast(pt.random.normal(0.5, 1), "float32")
         y_vv = y.clone()
@@ -711,7 +728,6 @@ class TestMeasurableCast:
             st.norm(0.5, 1).ppf(0.3),
         )
 
-    @pytest.mark.xfail(reason="Casting a discrete RV needs a query rewrite")
     def test_discrete_to_float(self):
         y = pt.cast(pt.random.poisson(3), "float64")
         y_vv = y.clone()
@@ -778,15 +794,13 @@ class TestMeasurableCast:
             logp(y, y.clone())
 
     def test_indirect_discrete_to_float_not_measurable(self):
-        # If the cast is not directly valued, downstream rewrites would classify the
-        # discrete base variable as continuous (e.g., applying a continuous jacobian)
+        # Casting preserves the discrete measure, so exponentiation is still unsupported.
         y = pt.exp(pt.cast(pt.random.poisson(3), "float64"))
         with pytest.raises(NotImplementedError):
             logp(y, y.clone())
 
 
 class TestMeasurableIdentityOps:
-    @pytest.mark.xfail(reason="Queries changing from a tensor to a scalar type are deferred")
     def test_scalar_from_tensor(self):
         y = pt.scalar_from_tensor(pt.random.normal(0.5, 1))
         y_vv = y.clone()

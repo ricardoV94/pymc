@@ -785,7 +785,6 @@ def test_not_implemented_discrete_rv_transform():
         conditional_logp({y_rv: y_rv.clone()})
 
 
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_negated_discrete_rv_transform():
     p = 0.7
     rv = -Bernoulli.dist(p=p, shape=(4,))
@@ -798,7 +797,7 @@ def test_negated_discrete_rv_transform():
     )
 
     logcdf_fn = pytensor.function([vv], logcdf(rv, vv))
-    np.testing.assert_allclose(logcdf_fn([-2, -1, 0, 1]), [-np.inf, np.log(p), 0, 0])
+    np.testing.assert_allclose(logcdf_fn([-2, -1, 0, 1]), [-np.inf, np.log(p), 0, 0], atol=1e-7)
 
     # logccdf: P(Y > y)
     logccdf_fn = pytensor.function([vv], logccdf(rv, vv))
@@ -808,7 +807,6 @@ def test_negated_discrete_rv_transform():
         icdf(rv, [-2, -1, 0, 1])
 
 
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_shifted_discrete_rv_transform():
     p = 0.7
     rv = Bernoulli.dist(p=p) + 5

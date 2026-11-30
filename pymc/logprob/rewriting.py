@@ -266,7 +266,7 @@ def materialize_rv_queries(fgraph, node):
     [query] = node.outputs
     if isinstance(result, tuple | list):
         return None
-    if isinstance(node.op, LogprobQuery) and isinstance(query.type, TensorType):
+    if isinstance(node.op.result_type, TensorType):
         result = query.type.filter_variable(result.astype(query.dtype))
     elif not query.type.is_super(result.type):
         return None

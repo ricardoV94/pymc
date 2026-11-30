@@ -51,13 +51,16 @@ from pytensor.tensor.random.rewriting import (
 )
 from pytensor.tensor.reshape import JoinDims, SplitDims, join_dims, split_dims
 from pytensor.tensor.rewriting.basic import elemwise_of
+from pytensor.tensor.type import discrete_dtypes, float_dtypes
 
 from pymc.logprob.abstract import (
     AbstractLogprobQuery,
+    ICDFQuery,
+    LogCCDFQuery,
+    LogCDFQuery,
     LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
-    ValuedRV,
     _icdf,
     _icdf_helper,
     _logcdf,
@@ -208,13 +211,12 @@ def find_measurable_stacks(fgraph, node) -> list[TensorVariable] | None:
 class MeasurableSplit(MeasurableOp, Split):
     """A placeholder used to specify a log-likelihood for a split sub-graph."""
 
-    __props__ = (*Split.__props__, "supp_axes", "logprob_axis", "measure_kind")
+    __props__ = (*Split.__props__, "supp_axes", "measure_kind")
     __str__ = Split.__str__
 
-    def __init__(self, len_splits, axis, supp_axes, logprob_axis, *, measure_kind):
+    def __init__(self, len_splits, axis, supp_axes, *, measure_kind):
         super().__init__(len_splits, axis)
         self.supp_axes = supp_axes
-        self.logprob_axis = logprob_axis
         self.measure_kind = measure_kind
 
 
@@ -232,15 +234,11 @@ def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
     if supp_axes is None:
         return None
 
-    logprob_axis = (
-        None if axis in supp_axes else axis - sum(supp_axis < axis for supp_axis in supp_axes)
-    )
     return (
         MeasurableSplit(
             node.op.len_splits,
             axis,
             supp_axes,
-            logprob_axis,
             measure_kind=get_measure_kind(x.owner_op),
         )
         .make_node(x, splits)
@@ -271,12 +269,10 @@ def measurable_split(fgraph, node):
         client_queries.extend(queries)
 
     joined_values = pt.join(op.axis, *(client.inputs[1] for client in client_queries))
-    if isinstance(node.op, LogprobQuery):
-        joined_query = LogprobQuery.for_factor(x, joined_values, op.supp_axes)
-    else:
-        joined_query = node.op(x, joined_values)
+    joined_query = node.op.with_inferred_result_type(x, joined_values, op.supp_axes)
+    result_axes = node.op.result_axes(x.ndim, op.supp_axes)
 
-    if op.logprob_axis is None:
+    if op.axis not in result_axes:
         # A complete support-axis split contributes one joint factor. Assign
         # each value a share so summing the factors gives the joint logp.
         weights = splits_size / splits_size.sum()
@@ -286,7 +282,7 @@ def measurable_split(fgraph, node):
             joined_query,
             splits_size,
             n_splits=op.len_splits,
-            axis=op.logprob_axis,
+            axis=result_axes.index(op.axis),
         )
     return {
         client_query.outputs[0]: split_query
@@ -310,18 +306,12 @@ class MeasurableDimShuffle(MeasurableOp, DimShuffle):
             self.new_order.index(axis) if axis in self.new_order else "x"
             for axis in range(input_ndim)
         )
-        batch_axes = tuple(axis for axis in range(input_ndim) if axis not in input_supp_axes)
-        self.factor_order = tuple(
-            "x" if axis == "x" else batch_axes.index(axis)
-            for axis in self.new_order
-            if axis not in input_supp_axes
-        )
 
     def __str__(self):
         return f"Measurable{super().__str__()}"
 
 
-@node_rewriter([LogprobQuery])
+@node_rewriter([AbstractLogprobQuery])
 def measurable_dimshuffle_query(fgraph, node):
     expr, value = node.inputs
     match expr.owner_op_and_inputs:
@@ -331,8 +321,14 @@ def measurable_dimshuffle_query(fgraph, node):
             return None
 
     value = DimShuffle(input_ndim=expr.ndim, new_order=op.value_order)(value)
-    child_query = LogprobQuery.for_factor(base_var, value, op.input_supp_axes)
-    return [child_query.dimshuffle(op.factor_order)]
+    result_axes = node.op.result_axes(base_var.ndim, op.input_supp_axes)
+    result_order = tuple(
+        "x" if axis == "x" else result_axes.index(axis)
+        for axis in op.new_order
+        if axis == "x" or axis in result_axes
+    )
+    child_query = node.op.with_inferred_result_type(base_var, value, op.input_supp_axes)
+    return [child_query.dimshuffle(result_order)]
 
 
 def _elemwise_root(var: TensorVariable) -> TensorVariable | None:
@@ -482,6 +478,11 @@ class MeasurableCast(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a cast sub-graph."""
 
     valid_scalar_types = (Cast,)
+    __props__ = (*MeasurableElemwise.__props__, "measure_kind")
+
+    def __init__(self, scalar_op, *, measure_kind):
+        self.measure_kind = measure_kind
+        super().__init__(scalar_op)
 
 
 @node_rewriter([elemwise_of(Cast)])
@@ -524,40 +525,42 @@ def find_measurable_casts(fgraph, node) -> list[TensorVariable] | None:
         if not isinstance(base_var.owner.op, MeasurableRound):
             return [pt.cast(pt.trunc(base_var), out_dtype.name)]
 
-    if in_kind < kind_order["f"] and out_kind == kind_order["f"]:
-        # Casting a discrete variable to float hides its discreteness from other
-        # rewrites, which classify variables by dtype (e.g., a continuous jacobian
-        # would wrongly be applied to scalings of the cast variable).
-        # Only claim the cast when it is directly valued.
-        if not all(
-            client != "output" and isinstance(client.op, ValuedRV)
-            for client, _ in fgraph.clients[out]
-        ):
+    cast_op = MeasurableCast(node.op.scalar_op, measure_kind=get_measure_kind(base_var.owner_op))
+    return [cast_op(base_var)]  # type: ignore[list-item]
+
+
+@node_rewriter([AbstractLogprobQuery])
+def measurable_cast_query(fgraph, node):
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case MeasurableCast(), base_var:
+            pass
+        case _:
             return None
 
-    return [MeasurableCast(scalar_op=node.op.scalar_op)(base_var)]  # type: ignore[list-item]
+    query = node.op
+    if isinstance(query, ICDFQuery):
+        if (
+            query.result_type is None
+            and base_var.dtype in discrete_dtypes
+            and expr.dtype in float_dtypes
+        ):
+            # Keep NaN quantiles representable through promotion to float.
+            query = ICDFQuery(expr.type)
+        quantile = query.with_inferred_result_type(base_var, value, ())
+        return [pt.cast(quantile, expr.dtype)]
 
-
-@_logprob.register(MeasurableCast)
-def cast_logprob(op, values, base_var, **kwargs):
-    [value] = values
-    # The cast is measure-preserving; the value is passed through as is.
-    # Casting it back could silently map impossible values to possible ones
-    # (e.g., 1.5 -> 1 for an integer base variable).
-    return _logprob_helper(base_var, value)
-
-
-@_logcdf.register(MeasurableCast)
-def cast_logcdf(op, value, base_var):
-    if base_var.type.dtype.startswith(("int", "uint", "bool")):
-        # For a discrete base variable, P(cast(X) <= 1.5) = P(X <= 1)
+    if isinstance(query, LogCDFQuery | LogCCDFQuery) and base_var.dtype in discrete_dtypes:
         value = pt.floor(value)
-    return _logcdf_helper(base_var, value)
 
+    if isinstance(query, LogCCDFQuery):
+        cdf_query = LogCDFQuery(query.result_type)
+        logcdf = cdf_query.with_inferred_result_type(
+            base_var, value, get_support_axes(base_var) or ()
+        )
+        return [pt.log1mexp(logcdf)]
 
-@_icdf.register(MeasurableCast)
-def cast_icdf(op, value, base_var):
-    return pt.cast(_icdf_helper(base_var, value), op.scalar_op.o_type.dtype)
+    return [query(base_var, value)]
 
 
 class MeasurableScalarFromTensor(MeasurableOp, ScalarFromTensor):
@@ -706,6 +709,9 @@ def logprob_split_dims(op, values, base_var, shape, **kwargs):
 
 measurable_ir_rewrites_db.register(
     "find_measurable_casts", find_measurable_casts, "basic", "tensor"
+)
+logprob_query_rewrites_db.register(
+    "measurable_cast_query", measurable_cast_query, "basic", "tensor"
 )
 
 # Note: pymc-extras (<0.5) registers an equivalent rewrite under the name
