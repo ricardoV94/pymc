@@ -241,22 +241,44 @@ def measurable_split(fgraph, node):
 class MeasurableDimShuffle(MeasurableOp, DimShuffle):
     """A placeholder used to specify a log-likelihood for a dimshuffle sub-graph."""
 
-    __props__ = (*DimShuffle.__props__, "input_supp_axes", "measure_kind")
+    __props__ = (
+        *DimShuffle.__props__,
+        "input_supp_axes",
+        "supp_axes",
+        "measure_kind",
+        "value_order",
+    )
 
-    def __init__(self, *, input_ndim, new_order, input_supp_axes, measure_kind):
+    def __init__(
+        self, *, input_ndim, new_order, input_supp_axes, supp_axes, measure_kind, value_order
+    ):
         super().__init__(input_ndim=input_ndim, new_order=new_order)
         self.input_supp_axes = input_supp_axes
+        self.supp_axes = supp_axes
         self.measure_kind = measure_kind
-        self.supp_axes = tuple(
-            i for i, axis in enumerate(self.new_order) if axis in input_supp_axes
-        )
-        self.value_order = tuple(
-            self.new_order.index(axis) if axis in self.new_order else "x"
-            for axis in range(input_ndim)
-        )
+        self.value_order = value_order
 
     def __str__(self):
         return f"Measurable{super().__str__()}"
+
+
+def make_measurable_dimshuffle(
+    op: DimShuffle, base_var: TensorVariable, input_supp_axes: tuple[int, ...]
+) -> TensorVariable:
+    new_order = op.new_order
+    value_order = tuple(
+        new_order.index(axis) if axis in new_order else "x" for axis in range(op.input_ndim)
+    )
+    measurable_var = MeasurableDimShuffle(
+        input_ndim=op.input_ndim,
+        new_order=new_order,
+        input_supp_axes=input_supp_axes,
+        supp_axes=tuple(i for i, axis in enumerate(new_order) if axis in input_supp_axes),
+        measure_kind=get_measure_kind(base_var),
+        value_order=value_order,
+    )(base_var)
+    assert isinstance(measurable_var, TensorVariable)
+    return measurable_var
 
 
 @node_rewriter([AbstractLogprobQuery])
@@ -295,15 +317,7 @@ def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
     ):
         return None
 
-    measurable_dimshuffle = MeasurableDimShuffle(
-        input_ndim=node.op.input_ndim,
-        new_order=node.op.new_order,
-        input_supp_axes=supp_axes,
-        measure_kind=get_measure_kind(base_var),
-    )(base_var)
-    assert isinstance(measurable_dimshuffle, TensorVariable)
-
-    return [measurable_dimshuffle]
+    return [make_measurable_dimshuffle(node.op, base_var, supp_axes)]
 
 
 class MeasurableBroadcast(MeasurableOp, Alloc):
