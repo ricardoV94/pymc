@@ -68,10 +68,11 @@ def test_normal_cumsum(size, axis):
     logprob = logp(rv, vv)
     assert_no_rvs(logprob)
 
-    assert np.isclose(
-        st.norm(0, 1).logpdf(np.ones(size)).sum(),
-        logprob.eval({vv: np.ones(size).cumsum(axis)}).sum(),
-    )
+    increments = np.ones(size, dtype=vv.dtype)
+    expected = st.norm(0, 1).logpdf(increments).sum(axis=axis)
+    actual = logprob.eval({vv: increments.cumsum(axis)})
+    assert actual.shape == expected.shape
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
 
 
 @pytest.mark.parametrize(
@@ -86,7 +87,6 @@ def test_normal_cumsum(size, axis):
         ((3, 2, 10), 2),
     ],
 )
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_bernoulli_cumsum(size, axis):
     _, rv = pt.random.bernoulli(
         0.9, size=size, rng=pt.random.shared_rng(seed=None), return_next_rng=True
@@ -96,10 +96,10 @@ def test_bernoulli_cumsum(size, axis):
     logprob = logp(rv, vv)
     assert_no_rvs(logprob)
 
-    assert np.isclose(
-        st.bernoulli(0.9).logpmf(np.ones(size)).sum(),
-        logprob.eval({vv: np.ones(size, int).cumsum(axis)}).sum(),
-    )
+    expected = st.bernoulli(0.9).logpmf(np.ones(size)).sum(axis=axis)
+    actual = logprob.eval({vv: np.ones(size, int).cumsum(axis)})
+    assert actual.shape == expected.shape
+    np.testing.assert_allclose(actual, expected, rtol=1e-6)
 
 
 def test_destructive_cumsum_fails():

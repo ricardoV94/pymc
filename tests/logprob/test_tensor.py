@@ -457,26 +457,26 @@ def test_measurable_dimshuffle_cdf():
     )
 
 
-def test_unmeasurable_dimshuffles():
-    # Test that graphs with DimShuffles that cannot be lifted/merged fail
-
+def test_dimshuffle_cumsum_logprob():
+    alpha = np.array([1.5, 2, 3], dtype=pytensor.config.floatX)
     # Initial support axis is at axis=-1
-    x = pt.random.dirichlet(
-        np.ones((3,)),
-        size=(4, 2),
-    )
+    x = pt.random.dirichlet(alpha, size=(4, 2))
     # Support axis is now at axis=-2
     y = x.dimshuffle((0, 2, 1))
-    # Downstream dimshuffle will not be lifted through cumsum. If it ever is,
-    # we will need a different measurable Op example
     z = pt.cumsum(y, axis=-2)
     # Support axis is now at axis=-3
     w = z.dimshuffle((1, 0, 2))
 
     w_vv = w.clone()
-    # TODO: Check that logp is correct if this type of graphs is ever supported
-    with pytest.raises(RuntimeError, match="could not be derived"):
-        conditional_logp({w: w_vv})
+    w_logp = conditional_logp({w: w_vv})[w_vv]
+    assert_no_rvs(w_logp)
+
+    increments = np.random.default_rng(92).dirichlet(alpha, size=(4, 2)).astype(x.dtype)
+    w_value = increments.cumsum(axis=-1).transpose(2, 0, 1)
+    expected = logp(x, increments).eval()
+    actual = w_logp.eval({w_vv: w_value})
+    assert actual.shape == (4, 2)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
 
 class TestMeasurableSplit:

@@ -41,19 +41,31 @@ from pytensor.graph.rewriting.basic import node_rewriter
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.extra_ops import CumOp
 
-from pymc.logprob.abstract import MeasurableOp, _logprob, _logprob_helper
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.abstract import LogprobQuery, MeasurableOp, get_measure_kind, get_support_axes
+from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
 from pymc.logprob.utils import filter_measurable_variables
 
 
 class MeasurableCumsum(MeasurableOp, CumOp):
     """A placeholder used to specify a log-likelihood for a cumsum sub-graph."""
 
+    __props__ = (*CumOp.__props__, "input_supp_axes", "measure_kind")
 
-@_logprob.register(MeasurableCumsum)
-def logprob_cumsum(op, values, base_rv, **kwargs):
-    """Compute the log-likelihood graph for a `Cumsum`."""
-    (value,) = values
+    def __init__(self, axis, *, input_supp_axes, measure_kind):
+        super().__init__(axis, mode="add")
+        self.input_supp_axes = input_supp_axes
+        self.supp_axes = tuple(sorted({axis, *input_supp_axes}))
+        self.measure_kind = measure_kind
+
+
+@node_rewriter([LogprobQuery])
+def measurable_cumsum_query(fgraph, node):
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case MeasurableCumsum() as op, base_rv:
+            pass
+        case _:
+            return None
 
     value_diff = pt.diff(value, axis=op.axis)
     value_diff = pt.concatenate(
@@ -69,9 +81,12 @@ def logprob_cumsum(op, values, base_rv, **kwargs):
         axis=op.axis,
     )
 
-    cumsum_logp = _logprob_helper(base_rv, value_diff)
-
-    return cumsum_logp
+    query = node.op
+    logp = query.with_inferred_result_type(base_rv, value_diff, op.input_supp_axes)
+    result_axes = query.result_axes(base_rv.ndim, op.input_supp_axes)
+    if op.axis in result_axes:
+        logp = logp.sum(axis=result_axes.index(op.axis))
+    return [logp]
 
 
 @node_rewriter([CumOp])
@@ -92,7 +107,15 @@ def find_measurable_cumsums(fgraph, node) -> list[TensorVariable] | None:
     if not filter_measurable_variables(node.inputs):
         return None
 
-    new_op = MeasurableCumsum(axis=node.op.axis or 0, mode="add")
+    input_supp_axes = get_support_axes(base_rv)
+    if input_supp_axes is None:
+        return None
+
+    new_op = MeasurableCumsum(
+        axis=node.op.axis or 0,
+        input_supp_axes=input_supp_axes,
+        measure_kind=get_measure_kind(base_rv.owner_op),
+    )
     new_rv = new_op.make_node(base_rv).default_output()
 
     return [new_rv]
@@ -103,4 +126,8 @@ measurable_ir_rewrites_db.register(
     find_measurable_cumsums,
     "basic",
     "cumsum",
+)
+
+logprob_query_rewrites_db.register(
+    "measurable_cumsum_query", measurable_cumsum_query, "basic", "cumsum"
 )
