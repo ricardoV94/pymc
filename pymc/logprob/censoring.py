@@ -225,9 +225,9 @@ def measurable_clip_query(fgraph, node):
     has_upper = upper_bound is not base_rv
     supp_axes = op.supp_axes or ()
     query = node.op
-    if isinstance(query, LogCCDFQuery):
-        cdf_query = LogCDFQuery(query.result_type)
-        return [pt.log1mexp(cdf_query.with_inferred_result_type(expr, value, supp_axes))]
+    is_logccdf = isinstance(query, LogCCDFQuery)
+    if is_logccdf and query.result_type is None:
+        query = LogCCDFQuery(query.infer_result_type(expr, value, supp_axes))
 
     result = query.with_inferred_result_type(base_rv, value, supp_axes)
 
@@ -260,10 +260,11 @@ def measurable_clip_query(fgraph, node):
         if has_upper:
             result = pt.minimum(result, upper_bound)
     else:
+        lower_tail, upper_tail = (0.0, -np.inf) if is_logccdf else (-np.inf, 0.0)
         if has_upper:
-            result = pt.switch(pt.ge(value, upper_bound), 0.0, result)
+            result = pt.switch(pt.ge(value, upper_bound), upper_tail, result)
         if has_lower:
-            result = pt.switch(pt.lt(value, lower_bound), -np.inf, result)
+            result = pt.switch(pt.lt(value, lower_bound), lower_tail, result)
 
     if has_lower and has_upper:
         result = CheckParameterValue("lower_bound <= upper_bound")(

@@ -61,10 +61,6 @@ from pymc.logprob.abstract import (
     LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
-    _icdf,
-    _icdf_helper,
-    _logcdf,
-    _logcdf_helper,
     _logprob,
     _logprob_helper,
     get_measure_kind,
@@ -556,24 +552,29 @@ def measurable_cast_query(fgraph, node):
         # An integer input guarantees an integer lattice. Inner casts handle it in a chain.
         value = pt.floor(value)
 
-    if isinstance(query, LogCCDFQuery):
-        cdf_query = LogCDFQuery(query.result_type)
-        logcdf = cdf_query.with_inferred_result_type(base_var, value, supp_axes or ())
-        return [pt.log1mexp(logcdf)]
-
     return [query(base_var, value)]
 
 
 class MeasurableScalarFromTensor(MeasurableOp, ScalarFromTensor):
     """ScalarFromTensor of a measurable variable."""
 
+    __props__ = (*ScalarFromTensor.__props__, "supp_axes", "measure_kind")
+
+    def __init__(self, *, supp_axes, measure_kind):
+        super().__init__()
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
+
 
 class MeasurableSpecifyAssumptions(MeasurableOp, SpecifyAssumptions):
     """SpecifyAssumptions of a measurable variable."""
 
+    __props__ = (*SpecifyAssumptions.__props__, "supp_axes", "measure_kind")
 
-class MeasurableDeepCopyOp(MeasurableOp, DeepCopyOp):
-    """DeepCopyOp of a measurable variable."""
+    def __init__(self, assumptions, *, supp_axes, measure_kind):
+        super().__init__(assumptions)
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
 
 @node_rewriter([ScalarFromTensor, SpecifyAssumptions, DeepCopyOp])
@@ -586,41 +587,36 @@ def find_measurable_identity_ops(fgraph, node) -> list | None:
         return None
 
     [base_var] = node.inputs
+    if isinstance(node.op, DeepCopyOp):
+        return [base_var]
+
+    metadata = {
+        "supp_axes": get_support_axes(base_var),
+        "measure_kind": get_measure_kind(base_var.owner_op),
+    }
     new_op: MeasurableOp
     if isinstance(node.op, ScalarFromTensor):
-        new_op = MeasurableScalarFromTensor()
-    elif isinstance(node.op, SpecifyAssumptions):
-        new_op = MeasurableSpecifyAssumptions(dict(node.op.assumptions))
+        new_op = MeasurableScalarFromTensor(**metadata)
     else:
-        new_op = MeasurableDeepCopyOp()
+        new_op = MeasurableSpecifyAssumptions(dict(node.op.assumptions), **metadata)
     return [new_op(base_var)]
 
 
-@_logprob.register(MeasurableScalarFromTensor)
-@_logprob.register(MeasurableSpecifyAssumptions)
-@_logprob.register(MeasurableDeepCopyOp)
-def identity_logprob(op, values, base_var, **kwargs):
+@node_rewriter([AbstractLogprobQuery])
+def measurable_identity_query(fgraph, node):
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case ((MeasurableScalarFromTensor() | MeasurableSpecifyAssumptions()), base_var):
+            pass
+        case _:
+            return None
+
     # The operation does not change the value, so the measure passes through.
     # Note that the assumptions of a SpecifyAssumptions are NOT stamped onto the value:
     # the value is an arbitrary query point (e.g., a sampler proposal), and a density
     # rewritten under trusted assumptions could return a finite logp where the honest
     # density would return -inf, just like a skipped support check.
-    [value] = values
-    return _logprob_helper(base_var, value)
-
-
-@_logcdf.register(MeasurableScalarFromTensor)
-@_logcdf.register(MeasurableSpecifyAssumptions)
-@_logcdf.register(MeasurableDeepCopyOp)
-def identity_logcdf(op, value, base_var):
-    return _logcdf_helper(base_var, value)
-
-
-@_icdf.register(MeasurableScalarFromTensor)
-@_icdf.register(MeasurableSpecifyAssumptions)
-@_icdf.register(MeasurableDeepCopyOp)
-def identity_icdf(op, value, base_var):
-    return _icdf_helper(base_var, value)
+    return [node.op(base_var, pt.as_tensor_variable(value))]
 
 
 class MeasurableJoinDims(MeasurableOp, JoinDims):
@@ -719,6 +715,9 @@ logprob_query_rewrites_db.register(
 # "find_measurable_value_identities"; the names must not collide
 measurable_ir_rewrites_db.register(
     "find_measurable_identity_ops", find_measurable_identity_ops, "basic", "tensor"
+)
+logprob_query_rewrites_db.register(
+    "measurable_identity_query", measurable_identity_query, "basic", "tensor"
 )
 
 measurable_ir_rewrites_db.register(

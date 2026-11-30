@@ -42,21 +42,27 @@ from pytensor.raise_op import CheckAndRaise
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.shape import SpecifyShape
 
-from pymc.logprob.abstract import MeasurableOp, _logprob, _logprob_helper
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.abstract import (
+    AbstractLogprobQuery,
+    ICDFQuery,
+    LogprobQuery,
+    MeasurableOp,
+    get_measure_kind,
+    get_support_axes,
+)
+from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
 from pymc.logprob.utils import filter_measurable_variables, replace_rvs_by_values
 
 
 class MeasurableSpecifyShape(MeasurableOp, SpecifyShape):
     """A placeholder used to specify a log-likelihood for a specify-shape sub-graph."""
 
+    __props__ = (*SpecifyShape.__props__, "supp_axes", "measure_kind")
 
-@_logprob.register(MeasurableSpecifyShape)
-def logprob_specify_shape(op, values, inner_rv, *shapes, **kwargs):
-    (value,) = values
-    # transfer specify_shape from rv to value
-    value = pt.specify_shape(value, shapes)
-    return _logprob_helper(inner_rv, value)
+    def __init__(self, *, supp_axes, measure_kind):
+        super().__init__()
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
 
 @node_rewriter([SpecifyShape])
@@ -70,7 +76,10 @@ def find_measurable_specify_shapes(fgraph, node) -> list[TensorVariable] | None:
     if not filter_measurable_variables([base_rv]):
         return None
 
-    new_rv = cast(TensorVariable, MeasurableSpecifyShape()(base_rv, *shape))
+    new_op = MeasurableSpecifyShape(
+        supp_axes=get_support_axes(base_rv), measure_kind=get_measure_kind(base_rv.owner_op)
+    )
+    new_rv = cast(TensorVariable, new_op(base_rv, *shape))
 
     return [new_rv]
 
@@ -86,14 +95,12 @@ measurable_ir_rewrites_db.register(
 class MeasurableCheckAndRaise(MeasurableOp, CheckAndRaise):
     """A placeholder used to specify a log-likelihood for an assert sub-graph."""
 
+    __props__ = (*CheckAndRaise.__props__, "supp_axes", "measure_kind")
 
-@_logprob.register(MeasurableCheckAndRaise)
-def logprob_check_and_raise(op, values, inner_rv, *assertions, **kwargs):
-    (value,) = values
-    # transfer assertion from rv to value
-    assertions = replace_rvs_by_values(assertions, rvs_to_values={inner_rv: value})
-    value = op(value, *assertions)
-    return _logprob_helper(inner_rv, value)
+    def __init__(self, exc_type, msg, *, supp_axes, measure_kind):
+        super().__init__(exc_type, msg)
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
 
 @node_rewriter([CheckAndRaise])
@@ -108,7 +115,12 @@ def find_measurable_check_and_raise(fgraph, node) -> list[TensorVariable] | None
         return None
 
     op = node.op
-    new_op = MeasurableCheckAndRaise(exc_type=op.exc_type, msg=op.msg)
+    new_op = MeasurableCheckAndRaise(
+        exc_type=op.exc_type,
+        msg=op.msg,
+        supp_axes=get_support_axes(base_rv),
+        measure_kind=get_measure_kind(base_rv.owner_op),
+    )
     new_rv = new_op.make_node(base_rv, *conds).default_output()
 
     return [new_rv]
@@ -119,4 +131,30 @@ measurable_ir_rewrites_db.register(
     find_measurable_check_and_raise,
     "basic",
     "assert",
+)
+
+
+@node_rewriter([AbstractLogprobQuery])
+def measurable_check_query(fgraph, node):
+    expr, value = node.inputs
+    query = node.op
+    match expr.owner_op_and_inputs:
+        case MeasurableSpecifyShape() as op, base_rv, *shape:
+            if isinstance(query, ICDFQuery):
+                quantile = query.with_inferred_result_type(base_rv, value, op.supp_axes or ())
+                return [pt.specify_shape(quantile, shape)]
+            value = pt.specify_shape(value, shape)
+        case MeasurableCheckAndRaise() as op, base_rv, *conditions if isinstance(
+            query, LogprobQuery
+        ):
+            conditions = replace_rvs_by_values(conditions, rvs_to_values={base_rv: value})
+            value = CheckAndRaise(op.exc_type, op.msg)(value, *conditions)
+        case _:
+            return None
+
+    return [query(base_rv, value)]
+
+
+logprob_query_rewrites_db.register(
+    "measurable_check_query", measurable_check_query, "basic", "checks"
 )
