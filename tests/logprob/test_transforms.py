@@ -668,9 +668,9 @@ def test_cosh_rv_transform():
         (pt.log1p, lambda x: pt.log(1 + x)),
         (pt.softplus, lambda x: pt.log(1 + pt.exp(x))),
         (pt.log1mexp, lambda x: pt.log(1 - pt.exp(x))),
-        (pt.log2, lambda x: pt.log(x) / pt.log(2)),
-        (pt.log10, lambda x: pt.log(x) / pt.log(10)),
-        (pt.exp2, lambda x: pt.exp(pt.log(2) * x)),
+        (pt.log2, lambda x: pt.log(x) / pt.log(pt.constant(2, dtype=x.dtype))),
+        (pt.log10, lambda x: pt.log(x) / pt.log(pt.constant(10, dtype=x.dtype))),
+        (pt.exp2, lambda x: pt.exp(pt.log(pt.constant(2, dtype=x.dtype)) * x)),
         (pt.expm1, lambda x: pt.exp(x) - 1),
         (pt.sigmoid, lambda x: 1 / (1 + pt.exp(-x))),
         (pt.sigmoid, lambda x: pt.exp(x) / (1 + pt.exp(x))),
@@ -686,13 +686,7 @@ def test_special_log_exp_transforms(canonical_func, raw_func):
     logp_test = logp(transformed_rv, vv)
     logp_ref = logp(ref_transformed_rv, vv)
 
-    if canonical_func in (pt.log2, pt.log10):
-        # in the cases of log2 and log10 floating point inprecision causes failure
-        # from equal_computations so evaluate logp and check all close instead
-        vv_test = np.array(0.25)
-        np.testing.assert_allclose(logp_ref.eval({vv: vv_test}), logp_test.eval({vv: vv_test}))
-    else:
-        assert equal_computations([logp_test], [logp_ref])
+    assert equal_computations([logp_test], [logp_ref])
 
 
 def test_measurable_power_exponent_with_constant_base():

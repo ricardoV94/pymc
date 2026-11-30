@@ -131,7 +131,7 @@ from pymc.logprob.abstract import (
     _logprob_helper,
 )
 from pymc.logprob.conditioning import ConditioningRewriter
-from pymc.logprob.rewriting import measurable_ir_rewrites_db, register_inversion
+from pymc.logprob.rewriting import register_algebraic, register_inversion, register_measurable_ir
 from pymc.logprob.utils import (
     CheckParameterValue,
     check_potential_measurability,
@@ -391,35 +391,22 @@ def measurable_transform_icdf(op: MeasurableTransform, value, *inputs):
     return icdf
 
 
+@register_algebraic("transform")
 @node_rewriter([reciprocal])
-def measurable_reciprocal_to_power(fgraph, node):
-    """Convert reciprocal of `MeasurableVariable`s to power."""
-    if not filter_measurable_variables(node.inputs):
+def reciprocal_to_power(fgraph, node):
+    """Express reciprocal as a power in stochastic expressions."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     [inp] = node.inputs
     return [pt.pow(inp, -1.0)]
 
 
-@node_rewriter([sqr, sqrt])
-def measurable_sqrt_sqr_to_power(fgraph, node):
-    """Convert square root or square of `MeasurableVariable`s to power form."""
-    if not filter_measurable_variables(node.inputs):
-        return None
-
-    [inp] = node.inputs
-
-    if isinstance(node.op.scalar_op, Sqr):
-        return [pt.pow(inp, 2)]
-
-    if isinstance(node.op.scalar_op, Sqrt):
-        return [pt.pow(inp, 1 / 2)]
-
-
+@register_algebraic("transform")
 @node_rewriter([true_div])
-def measurable_div_to_product(fgraph, node):
-    """Convert divisions involving `MeasurableVariable`s to products."""
-    if not filter_measurable_variables(node.inputs):
+def div_to_product(fgraph, node):
+    """Express division as multiplication by a reciprocal."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     numerator, denominator = node.inputs
@@ -437,30 +424,33 @@ def measurable_div_to_product(fgraph, node):
     return [pt.mul(numerator, pt.reciprocal(denominator))]
 
 
+@register_algebraic("transform")
 @node_rewriter([neg])
-def measurable_neg_to_product(fgraph, node):
-    """Convert negation of `MeasurableVariable`s to product with `-1`."""
-    if not filter_measurable_variables(node.inputs):
+def neg_to_product(fgraph, node):
+    """Express negation as multiplication by minus one."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     inp = node.inputs[0]
     return [pt.mul(inp, -1)]
 
 
+@register_algebraic("transform")
 @node_rewriter([sub])
-def measurable_sub_to_neg(fgraph, node):
-    """Convert subtraction involving `MeasurableVariable`s to addition with neg."""
-    if not filter_measurable_variables(node.inputs):
+def sub_to_neg(fgraph, node):
+    """Express subtraction as addition and negation."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     minuend, subtrahend = node.inputs
     return [pt.add(minuend, pt.neg(subtrahend))]
 
 
+@register_algebraic("transform")
 @node_rewriter([log1p, softplus, log1mexp, log2, log10])
-def measurable_special_log_to_log(fgraph, node):
+def special_log_to_log(fgraph, node):
     """Convert log1p, log1mexp, softplus, log2, log10 of `MeasurableVariable`s to log form."""
-    if not filter_measurable_variables(node.inputs):
+    if not check_potential_measurability(node.inputs):
         return None
 
     [inp] = node.inputs
@@ -472,26 +462,44 @@ def measurable_special_log_to_log(fgraph, node):
     if isinstance(node.op.scalar_op, Log1mexp):
         return [pt.log(1 - pt.exp(inp))]
     if isinstance(node.op.scalar_op, Log2):
-        return [pt.log(inp) / pt.log(2)]
+        return [pt.log(inp) / pt.log(pt.constant(2, dtype=node.outputs[0].dtype))]
     if isinstance(node.op.scalar_op, Log10):
-        return [pt.log(inp) / pt.log(10)]
+        return [pt.log(inp) / pt.log(pt.constant(10, dtype=node.outputs[0].dtype))]
 
 
+@register_algebraic("transform")
 @node_rewriter([expm1, sigmoid, exp2])
-def measurable_special_exp_to_exp(fgraph, node):
-    """Convert expm1, sigmoid, and exp2 of `MeasurableVariable`s to xp form."""
-    if not filter_measurable_variables(node.inputs):
+def special_exp_to_exp(fgraph, node):
+    """Lower expm1, sigmoid, and exp2 to elementary operations."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     [inp] = node.inputs
     if isinstance(node.op.scalar_op, Exp2):
-        return [pt.exp(pt.log(2) * inp)]
+        return [pt.exp(pt.log(pt.constant(2, dtype=node.outputs[0].dtype)) * inp)]
     if isinstance(node.op.scalar_op, Expm1):
         return [pt.add(pt.exp(inp), -1)]
     if isinstance(node.op.scalar_op, Sigmoid):
-        return [1 / (1 + pt.exp(-inp))]
+        return [pt.reciprocal(1 + pt.exp(-inp))]
 
 
+@register_measurable_ir("transform")
+@node_rewriter([sqr, sqrt])
+def measurable_sqrt_sqr_to_power(fgraph, node):
+    """Convert square root or square of `MeasurableVariable`s to power form."""
+    if not filter_measurable_variables(node.inputs):
+        return None
+
+    [inp] = node.inputs
+
+    if isinstance(node.op.scalar_op, Sqr):
+        return [pt.pow(inp, 2)]
+
+    if isinstance(node.op.scalar_op, Sqrt):
+        return [pt.pow(inp, 1 / 2)]
+
+
+@register_measurable_ir("transform", name="measurable_power_expotent_to_exp")
 @node_rewriter([pow])
 def measurable_power_exponent_to_exp(fgraph, node):
     """Convert power(base, rv) of `MeasurableVariable`s to exp(log(base) * rv) form."""
@@ -510,6 +518,7 @@ def measurable_power_exponent_to_exp(fgraph, node):
     return [pt.exp(pt.log(base) * inp_exponent)]
 
 
+@register_measurable_ir("transform")
 @node_rewriter(
     [
         exp,
@@ -603,73 +612,6 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
     )
     transform_out = transform_op.make_node(*transform_inputs).default_output()
     return [transform_out]
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_reciprocal_to_power",
-    measurable_reciprocal_to_power,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_sqrt_sqr_to_power",
-    measurable_sqrt_sqr_to_power,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_div_to_product",
-    measurable_div_to_product,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_neg_to_product",
-    measurable_neg_to_product,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_sub_to_neg",
-    measurable_sub_to_neg,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_special_log_to_log",
-    measurable_special_log_to_log,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_special_exp_to_exp",
-    measurable_special_exp_to_exp,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_power_expotent_to_exp",
-    measurable_power_exponent_to_exp,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_transforms",
-    find_measurable_transforms,
-    "basic",
-    "transform",
-)
 
 
 class _UnaryTransform(Transform):
