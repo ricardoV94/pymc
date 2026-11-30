@@ -52,6 +52,7 @@ from pytensor.tensor.random.rewriting import (
 )
 from pytensor.tensor.reshape import JoinDims, SplitDims, join_dims, split_dims
 from pytensor.tensor.rewriting.basic import elemwise_of
+from pytensor.tensor.shape import Reshape
 
 from pymc.logprob.abstract import (
     MeasurableElemwise,
@@ -66,10 +67,12 @@ from pymc.logprob.abstract import (
     promised_valued_rv,
 )
 from pymc.logprob.censoring import MeasurableRound
+from pymc.logprob.conditioning import ConditioningRewriter
 from pymc.logprob.rewriting import (
     assume_valued_outputs,
     early_measurable_ir_rewrites_db,
     measurable_ir_rewrites_db,
+    register_inversion,
     remove_promised_valued_rvs,
 )
 from pymc.logprob.utils import (
@@ -79,7 +82,38 @@ from pymc.logprob.utils import (
     get_related_valued_nodes,
     replace_rvs_by_values,
 )
-from pymc.pytensorf import constant_fold, get_symbolic_rv_shapes
+from pymc.pytensorf import constant_fold, get_symbolic_rv_shapes, resolve_shapes
+
+
+def split_joined_value(op: Join | MakeVector, components, value, *, broadcast_axis=False):
+    """Partition a joined or stacked value into its components."""
+    if isinstance(op, MakeVector):
+        singleton = value.type.shape[-1] == 1
+        return [value[..., 0 if singleton else i] for i in range(len(components))]
+    if len(components) == 1:
+        return [value]
+
+    sizes = [component.type.shape[op.axis] for component in components]
+    if None in sizes:
+        sizes = resolve_shapes([component.shape[op.axis] for component in components])
+    axis = value.ndim - components[0].ndim + op.axis
+    if broadcast_axis and value.type.shape[axis] == 1:
+        value = pt.broadcast_to(value, (*value.shape[:axis], sum(sizes), *value.shape[axis + 1 :]))
+    return pt.split(value, sizes, n_splits=len(components), axis=axis)
+
+
+@register_inversion("tensor")
+@node_rewriter([Join, MakeVector])
+def invert_join(fgraph, node):
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    inputs = node.inputs
+    if value is None or len(set(inputs)) != len(inputs):
+        return None
+
+    parts = split_joined_value(node.op, inputs, value)
+    if ConditioningRewriter.has_stochastic_ancestor(parts):
+        return None
+    return dict(zip(inputs, parts, strict=True))
 
 
 class MeasurableMakeVector(MeasurableOp, MakeVector):
@@ -203,6 +237,24 @@ def find_measurable_stacks(fgraph, node) -> list[TensorVariable] | None:
     return [measurable_stack]
 
 
+@register_inversion("tensor")
+@node_rewriter([Split])
+def invert_split(fgraph, node):
+    parts = [ConditioningRewriter.conditioning_value(fgraph, out) for out in node.outputs]
+    if any(part is None for part in parts):
+        return None
+    inp, sizes = node.inputs
+    (sizes,) = resolve_shapes([sizes])
+    if ConditioningRewriter.has_stochastic_ancestor([sizes]):
+        return None
+    axis = node.op.axis
+    for i, part in enumerate(parts):
+        shape = [None] * part.ndim
+        shape[axis] = sizes[i]
+        parts[i] = pt.specify_shape(part, shape)
+    return {inp: pt.join(axis, *parts)}
+
+
 class MeasurableSplit(MeasurableOp, Split):
     """A placeholder used to specify a log-likelihood for a split sub-graph."""
 
@@ -250,6 +302,45 @@ def logprob_split(op: MeasurableSplit, values, x, splits, **kwargs):
         n_splits=op.len_splits,
         axis=axis,
     )
+
+
+def inverse_dimshuffle(op: DimShuffle, value, *, expanded_axes=()):
+    """Undo a dimension shuffle on its value."""
+    batch_ndim = value.ndim - len(op.new_order)
+    order = (
+        *range(batch_ndim),
+        *(batch_ndim + axis for axis in expanded_axes),
+        *(
+            batch_ndim + op.new_order.index(axis) if axis in op.new_order else "x"
+            for axis in range(op.input_ndim)
+        ),
+    )
+    return DimShuffle(input_ndim=value.ndim, new_order=order)(value)
+
+
+@register_inversion("tensor")
+@node_rewriter([DimShuffle])
+def invert_dimshuffle(fgraph, node):
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    if value is None:
+        return None
+    [inp] = node.inputs
+    return {inp: inverse_dimshuffle(node.op, value)}
+
+
+@register_inversion("tensor")
+@node_rewriter([Reshape])
+def invert_reshape(fgraph, node):
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    if value is None:
+        return None
+    inp = node.inputs[0]
+    [out] = node.outputs
+    input_shape, output_shape = resolve_shapes([inp.shape, out.shape])
+    if ConditioningRewriter.has_stochastic_ancestor([input_shape, output_shape]):
+        return None
+    value = pt.specify_shape(value, tuple(output_shape))
+    return {inp: value.reshape(input_shape, ndim=inp.ndim)}
 
 
 class MeasurableDimShuffle(MeasurableOp, DimShuffle):
@@ -603,6 +694,37 @@ def identity_logcdf(op, value, base_var):
 @_icdf.register(MeasurableDeepCopyOp)
 def identity_icdf(op, value, base_var):
     return _icdf_helper(base_var, value)
+
+
+def inverse_join_split_dims(expr: TensorVariable, value: TensorVariable) -> TensorVariable:
+    """Undo a join or split of tensor dimensions."""
+    op, base_var, *_ = expr.owner_op_and_inputs
+    batch_ndim = value.ndim - expr.ndim
+    if isinstance(op, JoinDims):
+        [base_shape] = get_symbolic_rv_shapes([base_var])
+        unjoined_shape = [base_shape[i] for i in op.axis_range]
+        return split_dims(value, shape=unjoined_shape, axis=batch_ndim + op.start_axis)
+
+    n_axes = expr.ndim - base_var.ndim + 1
+    return join_dims(value, start_axis=batch_ndim + op.axis, n_axes=n_axes)
+
+
+@register_inversion("tensor")
+@node_rewriter([JoinDims, SplitDims])
+def invert_join_split_dims(fgraph, node):
+    [out] = node.outputs
+    value = ConditioningRewriter.conditioning_value(fgraph, out)
+    if value is None:
+        return None
+
+    if isinstance(node.op, SplitDims):
+        [shape] = resolve_shapes([out.shape])
+        value = pt.specify_shape(value, tuple(shape))
+
+    inverse = inverse_join_split_dims(out, value)
+    if ConditioningRewriter.has_stochastic_ancestor([inverse]):
+        return None
+    return {node.inputs[0]: inverse}
 
 
 class MeasurableJoinDims(MeasurableOp, JoinDims):

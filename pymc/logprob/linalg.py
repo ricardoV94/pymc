@@ -17,8 +17,49 @@ from pytensor.graph.rewriting.basic import node_rewriter
 from pytensor.tensor.math import _matmul
 
 from pymc.logprob.abstract import MeasurableBlockwise, MeasurableOp, _logprob, _logprob_helper
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.rewriting import measurable_ir_rewrites_db, register_inversion
 from pymc.logprob.utils import check_potential_measurability, filter_measurable_variables
+
+
+def matmul_has_inverse_shape(matrix, inp, out):
+    """Check that the coefficient can be square and the input is not broadcast."""
+    rows, cols = matrix.type.shape[-2:]
+    return (rows is None or cols is None or rows == cols) and (
+        inp.type.broadcastable[:-2] == out.type.broadcastable[:-2]
+    )
+
+
+def inverse_matmul(matrix, value, *, invert_right):
+    """Solve for the right or left operand given the matrix product."""
+    if invert_right:
+        return pt.linalg.solve(matrix, value)
+    return pt.linalg.solve(matrix.mT, value.mT).mT
+
+
+@register_inversion("linalg")
+@node_rewriter([_matmul])
+def invert_matmul(fgraph, node):
+    [out] = node.outputs
+    value = ConditioningRewriter.conditioning_value(fgraph, out)
+    if value is None:
+        return None
+
+    left, right = node.inputs
+    left_stochastic = ConditioningRewriter.has_stochastic_ancestor([left])
+    right_stochastic = ConditioningRewriter.has_stochastic_ancestor([right])
+    if left_stochastic == right_stochastic:
+        return None
+
+    matrix, inp = (left, right) if right_stochastic else (right, left)
+    if (
+        inp.dtype != value.dtype
+        or not inp.dtype.startswith("float")
+        or not matmul_has_inverse_shape(matrix, inp, out)
+    ):
+        return None
+
+    return {inp: inverse_matmul(matrix, value, invert_right=right_stochastic)}
 
 
 class MeasurableMatMul(MeasurableBlockwise):

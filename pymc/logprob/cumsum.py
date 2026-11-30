@@ -42,8 +42,34 @@ from pytensor.tensor import TensorVariable
 from pytensor.tensor.extra_ops import CumOp
 
 from pymc.logprob.abstract import MeasurableOp, _logprob, _logprob_helper
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.rewriting import measurable_ir_rewrites_db, register_inversion
 from pymc.logprob.utils import filter_measurable_variables
+
+
+def inverse_cumsum(value: TensorVariable, axis: int) -> TensorVariable:
+    """Recover increments, including the initial value."""
+    first = [slice(None)] * value.ndim
+    first[axis] = slice(0, 1)
+    return pt.concatenate([value[tuple(first)], pt.diff(value, axis=axis)], axis=axis)
+
+
+@register_inversion("cumsum")
+@node_rewriter([CumOp])
+def invert_cumsum(fgraph, node):
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    axis = node.op.axis
+    [out] = node.outputs
+    [inp] = node.inputs
+    if (
+        value is None
+        or node.op.mode != "add"
+        or (axis is None and out.ndim != 1)
+        or out.dtype != inp.dtype
+        or out.ndim != inp.ndim
+    ):
+        return None
+    return {inp: inverse_cumsum(value, axis or 0)}
 
 
 class MeasurableCumsum(MeasurableOp, CumOp):

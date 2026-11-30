@@ -77,6 +77,7 @@ from pytensor.scalar import (
     Sqrt,
     Tanh,
 )
+from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.math import (
     abs,
@@ -129,7 +130,8 @@ from pymc.logprob.abstract import (
     _logprob,
     _logprob_helper,
 )
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.rewriting import measurable_ir_rewrites_db, register_inversion
 from pymc.logprob.utils import (
     CheckParameterValue,
     check_potential_measurability,
@@ -171,6 +173,52 @@ class Transform(abc.ABC):
     def __str__(self):
         """Return a string representation of the object."""
         return f"{self.__class__.__name__}"
+
+
+@register_inversion("transforms")
+@node_rewriter([Elemwise])
+def invert_elemwise(fgraph, node):
+    scalar_op = node.op.scalar_op
+    if not isinstance(scalar_op, Add | Mul | Exp | Log | Pow):
+        return None
+    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+    if value is None:
+        return None
+
+    stochastic_indices = [
+        i
+        for i, inp in enumerate(node.inputs)
+        if ConditioningRewriter.has_stochastic_ancestor([inp])
+    ]
+    if len(stochastic_indices) != 1:
+        return None
+    [idx] = stochastic_indices
+    inp = node.inputs[idx]
+    if inp.dtype != value.dtype or not inp.dtype.startswith(("float", "int", "uint")):
+        return None
+
+    others = node.inputs[:idx] + node.inputs[idx + 1 :]
+    match scalar_op:
+        case Add():
+            inv = LocTransform(variadic_add).backward(value, *others)
+        case Exp():
+            inv = ExpTransform().backward(value)
+        case Log():
+            inv = LogTransform().backward(value)
+        case Pow() if idx == 0 and inp.dtype.startswith("float"):
+            try:
+                if pt.get_underlying_scalar_constant_value(others[0]) != -1:
+                    return None
+            except NotScalarConstantError:
+                return None
+            inv = PowerTransform(-1).backward(value)
+        case Mul() if find_negated_var(node.outputs[0]) is inp:
+            inv = -value
+        case Mul() if inp.dtype.startswith("float"):
+            inv = ScaleTransform(variadic_mul).backward(value, *others)
+        case _:
+            return None
+    return {inp: inv}
 
 
 class MeasurableTransform(MeasurableElemwise):
@@ -852,6 +900,9 @@ class PowerTransform(Transform):
         return pt.power(value, self.power)
 
     def backward(self, value, *inputs):
+        if self.power == -1:
+            return pt.reciprocal(value)
+
         inv_power = 1 / self.power
 
         # Powers that don't admit negative values
