@@ -38,6 +38,7 @@ import abc
 import warnings
 
 from collections.abc import Sequence
+from enum import Enum, auto
 from functools import singledispatch
 
 from pytensor.graph import Apply, Op, Variable
@@ -47,7 +48,7 @@ from pytensor.tensor import TensorVariable, log1mexp
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.random.op import RandomVariable
-from pytensor.tensor.type import TensorType
+from pytensor.tensor.type import TensorType, discrete_dtypes, float_dtypes
 from pytensor.tensor.utils import broadcast_static_dim_lengths
 
 
@@ -172,12 +173,17 @@ def _icdf_helper(rv, value):
     return rv_icdf
 
 
+class MeasureKind(Enum):
+    CONTINUOUS = auto()
+    DISCRETE = auto()
+    MIXED = auto()
+
+
 class MeasurableOp(abc.ABC):
     """An operation whose outputs can be assigned a measure/log-probability."""
 
     supp_axes: tuple[int, ...] | None = None
-    # Rank of the logprob tensor when the value has the same rank as the expression.
-    measure_rank: int | None = None
+    measure_kind: MeasureKind | None = None
 
     @property
     def ndim_supp(self) -> int | None:
@@ -185,6 +191,20 @@ class MeasurableOp(abc.ABC):
 
 
 MeasurableOp.register(RandomVariable)
+
+
+def get_measure_kind(op: Op | None) -> MeasureKind | None:
+    """Read an Op's measure kind, using the declared dtype for base RandomVariables."""
+    if (kind := getattr(op, "measure_kind", None)) is not None:
+        return kind
+    if not isinstance(op, RandomVariable):
+        return None
+
+    if op.dtype in float_dtypes:
+        return MeasureKind.CONTINUOUS
+    if op.dtype in discrete_dtypes:
+        return MeasureKind.DISCRETE
+    return None
 
 
 def get_support_axes(rv: TensorVariable) -> tuple[int, ...] | None:

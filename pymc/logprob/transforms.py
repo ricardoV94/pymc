@@ -122,11 +122,14 @@ from pymc.logprob.abstract import (
     LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
+    MeasureKind,
     _icdf,
     _icdf_helper,
     _logccdf_helper,
     _logcdf,
     _logcdf_helper,
+    _logprob_helper,
+    get_measure_kind,
     get_support_axes,
 )
 from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
@@ -176,7 +179,7 @@ class Transform(abc.ABC):
 class MeasurableTransform(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a transformed measurable variable."""
 
-    __props__ = (*MeasurableElemwise.__props__, "measurable_input_idx", "supp_axes", "measure_rank")
+    __props__ = (*MeasurableElemwise.__props__, "measurable_input_idx", "supp_axes", "measure_kind")
     __str__ = MeasurableElemwise.__str__
 
     valid_scalar_types = (
@@ -212,13 +215,13 @@ class MeasurableTransform(MeasurableElemwise):
         transform: Transform,
         measurable_input_idx: int,
         supp_axes,
-        measure_rank,
+        measure_kind: MeasureKind,
         **kwargs,
     ):
         self.transform_elemwise = transform
         self.measurable_input_idx = measurable_input_idx
         self.supp_axes = supp_axes
-        self.measure_rank = measure_rank
+        self.measure_kind = measure_kind
         super().__init__(*args, **kwargs)
 
 
@@ -227,6 +230,17 @@ def measurable_transform_logcdf(op: MeasurableTransform, value, *inputs):
     """Compute the log-CDF graph for a `MeasurabeTransform`."""
     other_inputs = list(inputs)
     measurable_input = other_inputs.pop(op.measurable_input_idx)
+    if op.measure_kind is MeasureKind.DISCRETE:
+        if isinstance(op.scalar_op, Add):
+            return _logcdf_helper(
+                measurable_input, op.transform_elemwise.backward(value, *other_inputs)
+            )
+        # Negation reverses the inequality, including any mass at the boundary.
+        return pt.logaddexp(
+            _logccdf_helper(measurable_input, -value),
+            _logprob_helper(measurable_input, -value),
+        )
+
     backward_value = op.transform_elemwise.backward(value, *other_inputs)
 
     # Fail if transformation is not injective
@@ -234,15 +248,8 @@ def measurable_transform_logcdf(op: MeasurableTransform, value, *inputs):
     if isinstance(backward_value, tuple):
         raise NotImplementedError
 
-    is_discrete = measurable_input.type.dtype.startswith("int")
-
     logcdf = _logcdf_helper(measurable_input, backward_value)
-    if is_discrete:
-        # For discrete distributions, P(X >= t) = P(X > t-1)
-        logccdf = _logccdf_helper(measurable_input, backward_value - 1)
-    else:
-        logccdf = _logccdf_helper(measurable_input, backward_value)
-
+    logccdf = _logccdf_helper(measurable_input, backward_value)
     if isinstance(op.scalar_op, Add) or getattr(op.scalar_op, "monotonic_increasing", False):
         pass
     elif getattr(op.scalar_op, "monotonic_decreasing", False):
@@ -265,9 +272,6 @@ def measurable_transform_logcdf(op: MeasurableTransform, value, *inputs):
         # We don't know if this Op is monotonically increasing/decreasing
         raise NotImplementedError
 
-    if is_discrete:
-        return logcdf
-
     # The jacobian is used to ensure a value in the supported domain was provided
     jacobian = op.transform_elemwise.log_jac_det(value, *other_inputs)
     return pt.switch(pt.isnan(jacobian), -np.inf, logcdf)
@@ -280,7 +284,7 @@ def measurable_transform_icdf(op: MeasurableTransform, value, *inputs):
     measurable_input = other_inputs.pop(op.measurable_input_idx)
 
     # Do not apply rewrite to discrete variables
-    if measurable_input.type.dtype.startswith("int"):
+    if op.measure_kind is MeasureKind.DISCRETE:
         raise NotImplementedError("icdf of transformed discrete variables not implemented")
 
     if isinstance(op.scalar_op, Add) or getattr(op.scalar_op, "monotonic_increasing", False):
@@ -475,16 +479,20 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
 
     [measurable_input] = measurable_inputs
     [measurable_output] = node.outputs
+    scalar_op = node.op.scalar_op
 
-    # Do not apply rewrite to discrete variables except for their addition and negation
-    if measurable_input.type.dtype.startswith("int"):
+    measure_kind = get_measure_kind(measurable_input.owner_op)
+    if measure_kind is MeasureKind.DISCRETE:
         if not (
-            find_negated_var(measurable_output) is not None or isinstance(node.op.scalar_op, Add)
+            isinstance(scalar_op, Add) or find_negated_var(measurable_output) is measurable_input
         ):
             return None
-        # Do not allow rewrite if output is cast to a float, because we don't have meta-info on the type of the MeasurableVariable
-        if not measurable_output.type.dtype.startswith("int"):
+        # Integer PMFs may assume that their argument is integral. A promotion to
+        # float can introduce fractional inverse values even for a simple shift.
+        if not np.can_cast(measurable_output.dtype, measurable_input.dtype, casting="same_kind"):
             return None
+    elif measure_kind is not MeasureKind.CONTINUOUS:
+        return None
 
     # Check that other inputs are not potentially measurable, in which case this rewrite
     # would be invalid
@@ -493,7 +501,6 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
     if check_potential_measurability(other_inputs):
         return None
 
-    scalar_op = node.op.scalar_op
     measurable_input_idx = 0
     transform_inputs: tuple[TensorVariable, ...] = (measurable_input,)
     transform: Transform
@@ -539,7 +546,7 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
         transform=transform,
         measurable_input_idx=measurable_input_idx,
         supp_axes=supp_axes,
-        measure_rank=measurable_output.ndim - len(supp_axes),
+        measure_kind=measure_kind,
     )
     transform_out = transform_op.make_node(*transform_inputs).default_output()
     return [transform_out]
@@ -558,7 +565,7 @@ def measurable_transform_query(fgraph, node):
     is_negated = find_negated_var(expr) is not None
     backward = -value if is_negated else transform.backward(value, *params)
 
-    if isinstance(op.scalar_op, Add) or is_negated:
+    if op.measure_kind is MeasureKind.DISCRETE or isinstance(op.scalar_op, Add) or is_negated:
         return [LogprobQuery.for_factor(x, backward, op.supp_axes)]
 
     branches = backward if isinstance(backward, tuple) else (backward,)

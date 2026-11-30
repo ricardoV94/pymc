@@ -38,7 +38,7 @@ from pymc import SymbolicRandomVariable, modelcontext
 from pymc.dims.distributions.transforms import DimTransform, log_odds_transform, log_transform
 from pymc.distributions.distribution import _support_point, support_point
 from pymc.distributions.shape_utils import DimsWithEllipsis, convert_dims_with_ellipsis
-from pymc.logprob.abstract import MeasurableOp, _icdf, _logccdf, _logcdf, _logprob
+from pymc.logprob.abstract import MeasurableOp, _icdf, _logccdf, _logcdf, _logprob, get_measure_kind
 from pymc.logprob.rewriting import logprob_rewrites_db, measurable_ir_rewrites_db
 from pymc.logprob.tensor import MeasurableDimShuffle
 from pymc.logprob.utils import filter_measurable_variables
@@ -182,6 +182,7 @@ def find_measurable_xtensor_from_tensor(fgraph, node) -> list[XTensorVariable] |
             input_ndim=ds_node.op.input_ndim,
             new_order=ds_node.op.new_order,
             input_supp_axes=tuple(range(x.ndim - ndim_supp, x.ndim)),
+            measure_kind=get_measure_kind(x.owner.op),
         )(x)
 
         if ndim_supp:

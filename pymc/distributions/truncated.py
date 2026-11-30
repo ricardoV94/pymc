@@ -43,7 +43,7 @@ from pymc.distributions.shape_utils import (
 )
 from pymc.distributions.transforms import _default_transform
 from pymc.exceptions import TruncationError
-from pymc.logprob.abstract import _logcdf, _logprob
+from pymc.logprob.abstract import _logcdf, _logprob, get_measure_kind
 from pymc.logprob.basic import icdf, logccdf, logcdf, logp
 from pymc.math import logdiffexp
 from pymc.pytensorf import collect_default_updates
@@ -70,7 +70,7 @@ class TruncatedRV(SymbolicRandomVariable):
             f"Truncated{self.base_rv_op._print_name[0]}",
             f"\\operatorname{{{self.base_rv_op._print_name[1]}}}",
         )
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, measure_kind=get_measure_kind(base_rv_op), **kwargs)
 
     @classmethod
     def rv_op(cls, dist, lower, upper, max_n_steps, *, size=None):

@@ -64,6 +64,7 @@ from pymc.logprob.abstract import (
     _logcdf_helper,
     _logprob,
     _logprob_helper,
+    get_measure_kind,
     get_support_axes,
     promised_valued_rv,
 )
@@ -207,14 +208,14 @@ def find_measurable_stacks(fgraph, node) -> list[TensorVariable] | None:
 class MeasurableSplit(MeasurableOp, Split):
     """A placeholder used to specify a log-likelihood for a split sub-graph."""
 
-    __props__ = (*Split.__props__, "supp_axes", "measure_rank", "logprob_axis")
+    __props__ = (*Split.__props__, "supp_axes", "logprob_axis", "measure_kind")
     __str__ = Split.__str__
 
-    def __init__(self, len_splits, axis, supp_axes, measure_rank, logprob_axis):
+    def __init__(self, len_splits, axis, supp_axes, logprob_axis, *, measure_kind):
         super().__init__(len_splits, axis)
         self.supp_axes = supp_axes
-        self.measure_rank = measure_rank
         self.logprob_axis = logprob_axis
+        self.measure_kind = measure_kind
 
 
 @node_rewriter([Split])
@@ -231,12 +232,17 @@ def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
     if supp_axes is None:
         return None
 
-    measure_rank = x.ndim - len(supp_axes)
     logprob_axis = (
         None if axis in supp_axes else axis - sum(supp_axis < axis for supp_axis in supp_axes)
     )
     return (
-        MeasurableSplit(node.op.len_splits, axis, supp_axes, measure_rank, logprob_axis)
+        MeasurableSplit(
+            node.op.len_splits,
+            axis,
+            supp_axes,
+            logprob_axis,
+            measure_kind=get_measure_kind(x.owner_op),
+        )
         .make_node(x, splits)
         .outputs
     )
@@ -291,11 +297,12 @@ def measurable_split(fgraph, node):
 class MeasurableDimShuffle(MeasurableOp, DimShuffle):
     """A placeholder used to specify a log-likelihood for a dimshuffle sub-graph."""
 
-    __props__ = (*DimShuffle.__props__, "input_supp_axes")
+    __props__ = (*DimShuffle.__props__, "input_supp_axes", "measure_kind")
 
-    def __init__(self, *, input_ndim, new_order, input_supp_axes):
+    def __init__(self, *, input_ndim, new_order, input_supp_axes, measure_kind):
         super().__init__(input_ndim=input_ndim, new_order=new_order)
         self.input_supp_axes = input_supp_axes
+        self.measure_kind = measure_kind
         self.supp_axes = tuple(
             i for i, axis in enumerate(self.new_order) if axis in input_supp_axes
         )
@@ -309,7 +316,6 @@ class MeasurableDimShuffle(MeasurableOp, DimShuffle):
             for axis in self.new_order
             if axis not in input_supp_axes
         )
-        self.measure_rank = len(self.factor_order)
 
     def __str__(self):
         return f"Measurable{super().__str__()}"
@@ -359,7 +365,10 @@ def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
         return None
 
     measurable_dimshuffle = MeasurableDimShuffle(
-        input_ndim=node.op.input_ndim, new_order=node.op.new_order, input_supp_axes=supp_axes
+        input_ndim=node.op.input_ndim,
+        new_order=node.op.new_order,
+        input_supp_axes=supp_axes,
+        measure_kind=get_measure_kind(base_var.owner_op),
     )(base_var)
     assert isinstance(measurable_dimshuffle, TensorVariable)
 
