@@ -415,8 +415,8 @@ class AbstractLogprobQuery(Op):
     def result_dtype(self, expr):
         return expr.dtype if expr.dtype in float_dtypes else config.floatX
 
-    def with_inferred_result_type(self, expr, value, supp_axes):
-        """Build a query with a concrete result type from the known support axes."""
+    def infer_result_type(self, expr, value, supp_axes):
+        """Infer the tensor type of the query result from the support axes."""
         axes = self.result_axes(expr.ndim, supp_axes)
         dims = zip(expr.type.shape, value.type.shape, strict=True)
         shape = tuple(
@@ -425,7 +425,11 @@ class AbstractLogprobQuery(Op):
             if axis in axes
         )
         dtype = self.result_type.dtype if self.result_type is not None else self.result_dtype(expr)
-        return type(self)(TensorType(dtype, shape=shape))(expr, value)
+        return TensorType(dtype, shape=shape)
+
+    def with_inferred_result_type(self, expr, value, supp_axes):
+        """Build a query with a concrete result type from the known support axes."""
+        return type(self)(self.infer_result_type(expr, value, supp_axes))(expr, value)
 
 
 class LogprobQuery(AbstractLogprobQuery):
@@ -445,7 +449,8 @@ class ICDFQuery(AbstractLogprobQuery):
         return tuple(range(ndim))
 
     def result_dtype(self, expr):
-        return expr.dtype
+        # Quantiles of integer-valued variables can return NaN.
+        return config.floatX if expr.dtype in discrete_dtypes else expr.dtype
 
 
 logprob_query = LogprobQuery()

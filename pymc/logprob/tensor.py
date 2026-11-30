@@ -51,7 +51,7 @@ from pytensor.tensor.random.rewriting import (
 )
 from pytensor.tensor.reshape import JoinDims, SplitDims, join_dims, split_dims
 from pytensor.tensor.rewriting.basic import elemwise_of
-from pytensor.tensor.type import discrete_dtypes, float_dtypes
+from pytensor.tensor.type import discrete_dtypes
 
 from pymc.logprob.abstract import (
     AbstractLogprobQuery,
@@ -478,10 +478,11 @@ class MeasurableCast(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a cast sub-graph."""
 
     valid_scalar_types = (Cast,)
-    __props__ = (*MeasurableElemwise.__props__, "measure_kind")
+    __props__ = (*MeasurableElemwise.__props__, "measure_kind", "supp_axes")
 
-    def __init__(self, scalar_op, *, measure_kind):
+    def __init__(self, scalar_op, *, measure_kind, supp_axes):
         self.measure_kind = measure_kind
+        self.supp_axes = supp_axes
         super().__init__(scalar_op)
 
 
@@ -525,7 +526,11 @@ def find_measurable_casts(fgraph, node) -> list[TensorVariable] | None:
         if not isinstance(base_var.owner.op, MeasurableRound):
             return [pt.cast(pt.trunc(base_var), out_dtype.name)]
 
-    cast_op = MeasurableCast(node.op.scalar_op, measure_kind=get_measure_kind(base_var.owner_op))
+    cast_op = MeasurableCast(
+        node.op.scalar_op,
+        measure_kind=get_measure_kind(base_var.owner_op),
+        supp_axes=get_support_axes(base_var),
+    )
     return [cast_op(base_var)]  # type: ignore[list-item]
 
 
@@ -533,31 +538,27 @@ def find_measurable_casts(fgraph, node) -> list[TensorVariable] | None:
 def measurable_cast_query(fgraph, node):
     expr, value = node.inputs
     match expr.owner_op_and_inputs:
-        case MeasurableCast(), base_var:
+        case MeasurableCast() as op, base_var:
             pass
         case _:
             return None
 
     query = node.op
+    supp_axes = op.supp_axes
     if isinstance(query, ICDFQuery):
-        if (
-            query.result_type is None
-            and base_var.dtype in discrete_dtypes
-            and expr.dtype in float_dtypes
-        ):
-            # Keep NaN quantiles representable through promotion to float.
-            query = ICDFQuery(expr.type)
-        quantile = query.with_inferred_result_type(base_var, value, ())
+        quantile = query.with_inferred_result_type(base_var, value, supp_axes or ())
         return [pt.cast(quantile, expr.dtype)]
 
+    if query.result_type is None and supp_axes is not None:
+        query = type(query)(query.infer_result_type(expr, value, supp_axes))
+
     if isinstance(query, LogCDFQuery | LogCCDFQuery) and base_var.dtype in discrete_dtypes:
+        # An integer input guarantees an integer lattice. Inner casts handle it in a chain.
         value = pt.floor(value)
 
     if isinstance(query, LogCCDFQuery):
         cdf_query = LogCDFQuery(query.result_type)
-        logcdf = cdf_query.with_inferred_result_type(
-            base_var, value, get_support_axes(base_var) or ()
-        )
+        logcdf = cdf_query.with_inferred_result_type(base_var, value, supp_axes or ())
         return [pt.log1mexp(logcdf)]
 
     return [query(base_var, value)]

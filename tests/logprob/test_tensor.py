@@ -747,6 +747,26 @@ class TestMeasurableCast:
         assert bern_icdf.type.dtype == "float64"
         np.testing.assert_allclose(bern_icdf.eval(), st.bernoulli(0.3).ppf(0.8))
 
+    def test_discrete_cast_chain(self):
+        rv = pt.cast(pt.cast(pt.random.poisson(3), "float32"), "float64")
+        for query, expected in [
+            (logcdf, st.poisson(3).logcdf(3)),
+            (logccdf, st.poisson(3).logsf(3)),
+        ]:
+            result = query(rv, 3.9)
+            assert result.dtype == rv.dtype
+            np.testing.assert_allclose(result.eval(), expected, rtol=1e-6)
+
+    def test_multivariate_cast(self):
+        base_rv = pt.random.multivariate_normal(np.zeros(3), np.eye(3), size=2, dtype="float64")
+        rv = pt.cast(base_rv, "float32").T
+        value = np.array([[0, 1, 0], [1, 2, 1]], dtype=rv.dtype)
+        result = logp(rv, value.T)
+        assert result.dtype == rv.dtype
+        np.testing.assert_allclose(
+            result.eval(), st.multivariate_normal(np.zeros(3), np.eye(3)).logpdf(value), rtol=1e-6
+        )
+
     def test_bool_to_int(self):
         y = pt.cast(pt.random.bernoulli(0.3), "int64")
         y_vv = y.clone()

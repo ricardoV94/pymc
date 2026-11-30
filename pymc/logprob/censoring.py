@@ -64,7 +64,6 @@ from pytensor.tensor.math import (
     trunc,
 )
 from pytensor.tensor.random.op import RandomVariable
-from pytensor.tensor.type import discrete_dtypes
 from pytensor.tensor.variable import TensorConstant
 
 from pymc.logprob.abstract import (
@@ -75,11 +74,8 @@ from pymc.logprob.abstract import (
     LogprobQuery,
     MeasurableElemwise,
     MeasureKind,
-    _logcdf,
-    _logprob,
     get_measure_kind,
-    logccdf_query,
-    logcdf_query,
+    get_support_axes,
 )
 from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
 from pymc.logprob.utils import (
@@ -97,10 +93,11 @@ class MeasurableClip(MeasurableElemwise):
     """
 
     valid_scalar_types = (Clip,)
-    __props__ = (*MeasurableElemwise.__props__, "measure_kind")
+    __props__ = (*MeasurableElemwise.__props__, "measure_kind", "supp_axes")
 
-    def __init__(self, *, measure_kind):
+    def __init__(self, *, measure_kind, supp_axes):
         self.measure_kind = measure_kind
+        self.supp_axes = supp_axes
         super().__init__(scalar_clip)
 
 
@@ -144,6 +141,10 @@ def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVari
             )
         base_var = inner_base
 
+    supp_axes = get_support_axes(base_var)
+    if supp_axes:
+        return None
+
     measure_kind = get_measure_kind(base_var.owner_op)
     if measure_kind is MeasureKind.CONTINUOUS and (
         lower_bound is not None or upper_bound is not None
@@ -157,7 +158,9 @@ def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVari
     if upper_bound is None:
         upper_bound = base_var
 
-    clipped_rv = MeasurableClip(measure_kind=measure_kind)(base_var, lower_bound, upper_bound)
+    clipped_rv = MeasurableClip(measure_kind=measure_kind, supp_axes=supp_axes)(
+        base_var, lower_bound, upper_bound
+    )
     # Dropping an infinite bound also drops the upcast it forced on the original clip,
     # which must be restored for the replacement to be type-compatible.
     # Let the Cast rewrite carry the clipped variable's measure through the upcast.
@@ -213,35 +216,29 @@ measurable_ir_rewrites_db.register(
 def measurable_clip_query(fgraph, node):
     expr, value = node.inputs
     match expr.owner_op_and_inputs:
-        case MeasurableClip(), base_rv, lower_bound, upper_bound:
+        case MeasurableClip() as op, base_rv, lower_bound, upper_bound:
             pass
         case _:
             return None
 
     has_lower = lower_bound is not base_rv
     has_upper = upper_bound is not base_rv
+    supp_axes = op.supp_axes or ()
     query = node.op
     if isinstance(query, LogCCDFQuery):
         cdf_query = LogCDFQuery(query.result_type)
-        return [pt.log1mexp(cdf_query.with_inferred_result_type(expr, value, ()))]
+        return [pt.log1mexp(cdf_query.with_inferred_result_type(expr, value, supp_axes))]
 
-    if (
-        isinstance(query, ICDFQuery)
-        and query.result_type is None
-        and base_rv.dtype in discrete_dtypes
-    ):
-        # Discrete quantiles can return NaN for invalid probabilities.
-        query = ICDFQuery(base_rv.type.clone(dtype=pytensor.config.floatX))
-
-    result = query.with_inferred_result_type(base_rv, value, ())
+    result = query.with_inferred_result_type(base_rv, value, supp_axes)
 
     if isinstance(query, LogprobQuery):
         # Clipping pools the tails into point masses at the bounds.
         if has_upper:
             measure_kind = get_measure_kind(base_rv.owner_op)
-            if measure_kind is None:
+            if measure_kind not in (MeasureKind.CONTINUOUS, MeasureKind.DISCRETE):
                 return None
-            upper_mass = logccdf_query.with_inferred_result_type(base_rv, value, ())
+            ccdf_query = LogCCDFQuery(query.result_type)
+            upper_mass = ccdf_query.with_inferred_result_type(base_rv, value, supp_axes)
             if measure_kind is MeasureKind.DISCRETE:
                 upper_mass = pt.logaddexp(upper_mass, result)
             result = pt.switch(
@@ -250,7 +247,8 @@ def measurable_clip_query(fgraph, node):
                 pt.switch(pt.gt(value, upper_bound), -np.inf, result),
             )
         if has_lower:
-            lower_mass = logcdf_query.with_inferred_result_type(base_rv, value, ())
+            cdf_query = LogCDFQuery(query.result_type)
+            lower_mass = cdf_query.with_inferred_result_type(base_rv, value, supp_axes)
             result = pt.switch(
                 pt.eq(value, lower_bound),
                 lower_mass,
@@ -283,6 +281,8 @@ class MeasurableRound(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a rounded RV sub-graph."""
 
     valid_scalar_types = (RoundHalfToEven, RoundHalfAwayFromZero, Floor, Ceil, Trunc)
+    measure_kind = MeasureKind.DISCRETE
+    supp_axes = ()
 
 
 @node_rewriter(tracks=[ceil, floor, round_half_to_even, round_half_away_from_zero, trunc])
@@ -308,7 +308,7 @@ def find_measurable_roundings(fgraph: FunctionGraph, node: Apply) -> list[Tensor
     # than assumed continuous. Once MeasurableVariables carry the meta-information of
     # the RV they encapsulate (https://github.com/pymc-devs/pymc/issues/6360), the
     # support can be read off the base variable directly and this may be relaxed.
-    if not isinstance(base_var.owner.op, RandomVariable):
+    if not isinstance(base_var.owner.op, RandomVariable) or get_support_axes(base_var) != ():
         return None
 
     rounded_op = MeasurableRound(node.op.scalar_op)
@@ -325,8 +325,8 @@ measurable_ir_rewrites_db.register(
 )
 
 
-@_logprob.register(MeasurableRound)
-def round_logprob(op, values, base_rv, **kwargs):
+@node_rewriter([LogprobQuery])
+def measurable_round_query(fgraph, node):
     r"""Logprob of a rounded censored distribution.
 
     The probability of a distribution rounded to the nearest integer is given by
@@ -355,7 +355,12 @@ def round_logprob(op, values, base_rv, **kwargs):
     for negative values, with both intervals pooled at zero.
 
     """
-    (value,) = values
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case MeasurableRound() as op, base_rv:
+            pass
+        case _:
+            return None
 
     if not value.type.dtype.startswith("float"):
         # The Ops below snap the value onto the cell whose mass it asks for, and only
@@ -388,17 +393,16 @@ def round_logprob(op, values, base_rv, **kwargs):
     else:
         raise TypeError(f"Unsupported scalar_op {op.scalar_op}")  # pragma: no cover
 
-    base_rv_op = base_rv.owner.op
-    base_rv_inputs = base_rv.owner.inputs
-
-    logcdf_upper = _logcdf(base_rv_op, value_upper, *base_rv_inputs)
-    logcdf_lower = _logcdf(base_rv_op, value_lower, *base_rv_inputs)
-
-    if base_rv_op.name:
-        logcdf_upper.name = f"{base_rv_op}_logcdf_upper"
-        logcdf_lower.name = f"{base_rv_op}_logcdf_lower"
+    cdf_query = LogCDFQuery(node.op.result_type)
+    logcdf_upper = cdf_query.with_inferred_result_type(base_rv, value_upper, op.supp_axes)
+    logcdf_lower = cdf_query.with_inferred_result_type(base_rv, value_lower, op.supp_axes)
 
     # TODO: Figure out better solution to avoid this circular import
     from pymc.math import logdiffexp
 
-    return logdiffexp(logcdf_upper, logcdf_lower)
+    return [logdiffexp(logcdf_upper, logcdf_lower)]
+
+
+logprob_query_rewrites_db.register(
+    "measurable_round_query", measurable_round_query, "basic", "censoring"
+)

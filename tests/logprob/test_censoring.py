@@ -41,7 +41,7 @@ import pytest
 import scipy as sp
 import scipy.stats as st
 
-from pymc import logp
+from pymc import DiracDelta, Mixture, logp
 from pymc.logprob import conditional_logp
 from pymc.logprob.basic import icdf, logcdf, transformed_conditional_logp
 from pymc.logprob.censoring import MeasurableClip
@@ -95,6 +95,12 @@ def test_clip_discrete_float_cast():
     base_rv = pt.cast(pt.random.poisson(2), "float64")
     rv = pt.clip(base_rv, 1.0, 4.0)
     np.testing.assert_allclose(logp(rv, 4.0).eval(), st.poisson(2).logsf(3))
+
+
+def test_clip_mixed_rv():
+    base_rv = Mixture.dist([0.5, 0.5], [DiracDelta.dist(0.75), pt.random.normal()])
+    with pytest.raises(NotImplementedError):
+        logp(pt.minimum(base_rv, 0.75), 0.75)
 
 
 def test_one_sided_clip():
@@ -306,6 +312,11 @@ def test_rounding(rounding_op):
         logprob.eval({xr_vv: test_value}),
         expected_logp,
     )
+
+
+def test_rounded_rv_shift():
+    rv = pt.floor(pt.random.normal()) + 2
+    np.testing.assert_allclose(logp(rv, 2.0).eval(), np.log(st.norm.cdf(1) - st.norm.cdf(0)))
 
 
 @pytest.mark.parametrize("rounding_op", (pt.floor, pt.ceil, pt.trunc))
