@@ -874,18 +874,7 @@ class TestMeasurableJoinSplitDims:
             st.norm(np.arange(6).reshape((2, 3)), 1).logpdf(y_test),
         )
 
-    @pytest.mark.parametrize(
-        "transform_first",
-        (
-            False,
-            pytest.param(
-                True,
-                marks=pytest.mark.xfail(
-                    reason="JoinDims queries on transformed inputs are deferred"
-                ),
-            ),
-        ),
-    )
+    @pytest.mark.parametrize("transform_first", (False, True))
     def test_elemwise_chain(self, transform_first):
         rng = np.random.default_rng(165)
         x = pt.random.normal(pt.arange(6).reshape((2, 3)), 1, size=(2, 3))
@@ -898,21 +887,19 @@ class TestMeasurableJoinSplitDims:
             st.norm(np.arange(6), 1).logpdf(np.log(y_test)) - np.log(y_test),
         )
 
-    @pytest.mark.xfail(reason="JoinDims queries on multivariate RVs are deferred")
     def test_multivariate_directly_valued(self):
         rng = np.random.default_rng(166)
 
-        # The joined region extends into the support dimension consumed by the logp,
-        # so only the remaining batch dimension is re-joined
+        # The joined axis absorbs both the batch and support axes.
         x = pt.random.dirichlet(pt.ones(3), size=(2,))
         y = pt.join_dims(x)
         y_vv = y.clone()
         y_test = rng.dirichlet(np.ones(3), size=2).ravel()
         y_logp = logp(y, y_vv).eval({y_vv: y_test})
-        assert y_logp.shape == (2,)
+        assert y_logp.shape == ()
         np.testing.assert_allclose(
             y_logp,
-            st.dirichlet(np.ones(3)).logpdf(y_test.reshape((2, 3)).T),
+            st.dirichlet(np.ones(3)).logpdf(y_test.reshape((2, 3)).T).sum(),
         )
 
         # The split dimension is the support dimension itself
@@ -927,9 +914,6 @@ class TestMeasurableJoinSplitDims:
             st.dirichlet(np.ones(6)).logpdf(y2_test.ravel()),
         )
 
-    @pytest.mark.xfail(
-        reason="Joining dimensions in a query whose result has lower rank is deferred"
-    )
     def test_multivariate_indirect_join_within_batch(self):
         # A join contained in the batch axes leaves the support axes rightmost,
         # so it is measurable even behind other operations
@@ -945,7 +929,6 @@ class TestMeasurableJoinSplitDims:
             st.dirichlet(np.ones(3)).logpdf(np.log(y_test).T) - np.log(y_test).sum(-1),
         )
 
-    @pytest.mark.xfail(reason="Joining dimensions inside the support of a query is deferred")
     def test_multivariate_indirect_join_within_support(self):
         # A join contained in the support axes just deflates them into fewer
         # rightmost axes, so it is measurable even behind other operations
@@ -960,21 +943,19 @@ class TestMeasurableJoinSplitDims:
             st.norm.logpdf(np.log(y_test)).sum() - np.log(y_test).sum(),
         )
 
-    # batch size 1 is the treacherous case: if the straddling join were wrongly
-    # claimed, the truncated logp would silently broadcast against the fused value
-    # dimension instead of raising a shape error
     @pytest.mark.parametrize("batch_size", (1, 2))
-    def test_multivariate_indirect_straddling_join_not_measurable(self, batch_size):
-        # A join straddling the batch/support boundary merges batch and support axes;
-        # it is only measurable when directly valued
-        x = pt.random.dirichlet(pt.ones(3), size=(batch_size,))
-        y = pt.exp(pt.join_dims(x))
-        with pytest.raises(NotImplementedError):
-            logp(y, y.clone())
+    def test_multivariate_indirect_straddling_join(self, batch_size):
+        rng = np.random.default_rng(170)
+        x = pt.random.dirichlet(pt.ones(3), size=(2, batch_size))
+        y = pt.exp(pt.join_dims(x, start_axis=1))
+        y_vv = y.type()
+        x_test = rng.dirichlet(np.ones(3), size=(2, batch_size)).reshape(-1, 3)
+        y_test = np.exp(x_test).reshape(2, -1)
+        y_logp = logp(y, y_vv).eval({y_vv: y_test})
+        expected = st.dirichlet(np.ones(3)).logpdf(x_test.T).reshape(2, batch_size).sum(axis=1)
+        assert y_logp.shape == (2,)
+        np.testing.assert_allclose(y_logp, expected - np.log(y_test).sum(axis=1))
 
-    @pytest.mark.xfail(
-        reason="Splitting dimensions in a query whose result has lower rank is deferred"
-    )
     def test_multivariate_indirect_split(self):
         # Splitting only inflates a single axis, so it is measurable even for
         # multivariate variables behind other operations
