@@ -312,9 +312,7 @@ def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
 
     [base_var] = node.inputs
     supp_axes = get_support_axes(base_var)
-    if supp_axes is None or any(
-        axis in supp_axes or base_var.type.shape[axis] != 1 for axis in node.op.drop
-    ):
+    if supp_axes is None or any(base_var.type.shape[axis] != 1 for axis in node.op.drop):
         return None
 
     return [make_measurable_dimshuffle(node.op, base_var, supp_axes)]

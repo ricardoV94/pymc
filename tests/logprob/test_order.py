@@ -131,22 +131,8 @@ class TestMax:
             (3, 0.01, 0),
             (2, 0.2, None),
             (4, 0.5, 0),
-            pytest.param(
-                (3, 4),
-                0.9,
-                None,
-                marks=pytest.mark.xfail(
-                    reason="The prototype does not infer the query result rank"
-                ),
-            ),
-            pytest.param(
-                (3, 4),
-                0.75,
-                (1, 0),
-                marks=pytest.mark.xfail(
-                    reason="The prototype does not infer the query result rank"
-                ),
-            ),
+            ((3, 4), 0.9, None),
+            ((3, 4), 0.75, (1, 0)),
         ],
     )
     def test_max_logprob(self, shape, value, axis):
@@ -162,6 +148,7 @@ class TestMax:
         x_max_value = pt.scalar("x_max_value")
         x_max_logprob = logp(x_max, x_max_value)
 
+        assert x_max_logprob.ndim == 0
         assert_no_rvs(x_max_logprob)
 
         test_value = value
@@ -188,7 +175,6 @@ class TestMax:
             ((3, 4), 0.75, (1, 0)),
         ],
     )
-    @pytest.mark.xfail(reason="Minimum queries need to propagate through the negated input")
     def test_min_logprob(self, shape, value, axis):
         """Test whether the logprob for ```pt.mix``` produces the corrected
         The fact that order statistics of i.i.d. uniform RVs ~ Beta is used here:
@@ -229,7 +215,6 @@ class TestMax:
         "lam, size, value, axis",
         [(2, 3, 1, -1), (2, 3, 1, 0), (1, 2, 2, None), (0, 4, 0, 0)],
     )
-    @pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
     def test_max_discrete(self, lam, size, value, axis):
         x = pt.random.poisson(name="x", lam=lam, size=size)
         x_max = pt.max(x, axis=axis)
@@ -252,7 +237,6 @@ class TestMax:
         "lam, n, test_value, axis",
         [(2, 3, 1, -1), (2, 3, 1, 0), (1, 2, 2, None), (0, 4, 0, 0)],
     )
-    @pytest.mark.xfail(reason="Minimum queries need to propagate through the negated input")
     def test_min_discrete(self, lam, n, test_value, axis):
         x = pt.random.poisson(name="x", lam=lam, size=(n,))
         x_min = pt.min(x, axis=axis)
@@ -270,7 +254,6 @@ class TestMax:
             rtol=1e-06,
         )
 
-    @pytest.mark.xfail(reason="Minimum queries need to propagate through the negated input")
     def test_min_max_bernoulli(self):
         p = 0.7
         q = 1 - p
