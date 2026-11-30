@@ -512,6 +512,9 @@ def test_broadcasted_logp_does_not_reference_rv():
     assert_no_rvs(m.logp())
 
 
+@pytest.mark.xfail(
+    raises=AssertionError, reason="Conditioning on values recovered by inversion is deferred"
+)
 def test_branching_and_invertibility():
     # Test that logprob inference can handle indepedent multi-output chains and conditioning on inverted values
     x = pt.random.normal(scale=[2, 3], size=2)

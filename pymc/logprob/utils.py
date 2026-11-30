@@ -54,7 +54,7 @@ from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.variable import TensorVariable
 
-from pymc.logprob.abstract import MeasurableOp, ValuedRV, _logprob
+from pymc.logprob.abstract import MeasurableOp, PromisedValuedRV, ValuedRV, _logprob
 from pymc.pytensorf import replace_vars_in_graphs
 
 if typing.TYPE_CHECKING:
@@ -157,8 +157,8 @@ def filter_measurable_variables(inputs):
 
 def check_potential_measurability(inputs: Iterable[TensorVariable]) -> bool:
     def expand_fn(var):
-        # expand_fn does not go beyond valued_rvs or any MeasurableOp variables
-        if var.owner and not isinstance(var.owner.op, MeasurableOp | ValuedRV):
+        # Stop at conditioning boundaries and measurable Ops.
+        if var.owner and not isinstance(var.owner.op, MeasurableOp | ValuedRV | PromisedValuedRV):
             return var.owner.inputs
         else:
             return []

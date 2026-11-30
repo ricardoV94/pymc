@@ -264,27 +264,9 @@ def test_measurable_join_with_constant_input():
         ((5,), (3,), -1, True),
         ((5, 2), (3, 2), 0, True),
         ((2, 5), (2, 3), 1, True),
-        pytest.param(
-            (2, 5),
-            (2, 5),
-            0,
-            False,
-            marks=pytest.mark.xfail(reason="Join of expanded stack inputs is deferred"),
-        ),
-        pytest.param(
-            (2, 5),
-            (2, 5),
-            1,
-            False,
-            marks=pytest.mark.xfail(reason="Join of expanded stack inputs is deferred"),
-        ),
-        pytest.param(
-            (2, 5),
-            (2, 5),
-            2,
-            False,
-            marks=pytest.mark.xfail(reason="Join of expanded stack inputs is deferred"),
-        ),
+        ((2, 5), (2, 5), 0, False),
+        ((2, 5), (2, 5), 1, False),
+        ((2, 5), (2, 5), 2, False),
     ],
 )
 def test_measurable_join_univariate(size1, size2, axis, concatenate):
@@ -335,7 +317,6 @@ def test_measurable_join_univariate(size1, size2, axis, concatenate):
         ((5, 6), 10, (5, 6), 10, 2, False, 2),
     ],
 )
-@pytest.mark.xfail(reason="Join queries on multivariate RVs are deferred")
 def test_measurable_join_multivariate(
     size1, supp_size1, size2, supp_size2, axis, concatenate, logp_axis
 ):

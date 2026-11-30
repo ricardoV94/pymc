@@ -269,14 +269,11 @@ def random_walk_support_point(op, rv, init_dist, innovation_dist, steps):
 
 @_logprob.register(RandomWalkRV)
 def random_walk_logp(op, values, *inputs, **kwargs):
-    # Although we can derive the logprob of random walks, it does not collapse
-    # what we consider the core dimension of steps. We do it manually here.
     (value,) = values
     # Recreate RV and obtain inner graph
     rv_node = op.make_node(*inputs)
     rv = op.fgraph.bind(rv_node.inputs)[op.default_output]
-    # Obtain logp of the inner graph and collapse steps dimension
-    return logp(rv, value).sum(axis=-1)
+    return logp(rv, value)
 
 
 class PredefinedRandomWalk(ABCMeta):

@@ -40,7 +40,9 @@ from pytensor import tensor as pt
 from pytensor.assumptions.specify import SpecifyAssumptions
 from pytensor.compile.ops import DeepCopyOp
 from pytensor.graph.fg import FunctionGraph
+from pytensor.graph.replace import graph_replace
 from pytensor.graph.rewriting.basic import node_rewriter
+from pytensor.graph.traversal import ancestors, toposort
 from pytensor.scalar.basic import Cast
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.basic import Alloc, Join, MakeVector, ScalarFromTensor, Split
@@ -61,6 +63,8 @@ from pymc.logprob.abstract import (
     LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
+    MeasureKind,
+    PromisedValuedRV,
     _logprob,
     _logprob_helper,
     get_measure_kind,
@@ -81,7 +85,7 @@ from pymc.logprob.utils import (
     get_related_valued_nodes,
     replace_rvs_by_values,
 )
-from pymc.pytensorf import constant_fold, get_symbolic_rv_shapes
+from pymc.pytensorf import get_symbolic_rv_shapes, resolve_shapes
 
 
 class MeasurableMakeVector(MeasurableOp, MakeVector):
@@ -110,64 +114,130 @@ def logprob_make_vector(op, values, *base_rvs, **kwargs):
     return pt.stack(logps)
 
 
+class JoinWithPromisedValues(Join):
+    """A Join whose components can depend on the promised values of siblings."""
+
+
+@node_rewriter([Join])
+def promise_join_values(fgraph, node):
+    """Treat direct sibling values as fixed inside the components of this Join."""
+    if type(node.op) is not Join:
+        return None
+
+    components = set(node.inputs)
+    conditioned = {}
+    for producer in toposort(node.inputs):
+        for component in producer.outputs:
+            if component not in components:
+                continue
+            replacements = {
+                var: promised_valued_rv(conditioned[var])
+                for var in ancestors([component], blockers=conditioned)
+                if var in conditioned
+            }
+            conditioned[component] = (
+                graph_replace(component, replacements) if replacements else component
+            )
+
+    inputs = [conditioned.get(var, var) for var in node.inputs]
+    if any(old is not new for old, new in zip(node.inputs, inputs, strict=True)):
+        return [JoinWithPromisedValues(node.op.axis)(*inputs)]
+
+
 class MeasurableJoin(MeasurableOp, Join):
-    """A placeholder used to specify a log-likelihood for a join sub-graph."""
+    """A Join with measurable components."""
+
+    __props__ = (*Join.__props__, "input_supp_axes", "measure_kind")
+
+    def __init__(self, axis, *, input_supp_axes, measure_kind):
+        super().__init__(axis)
+        self.input_supp_axes = input_supp_axes
+        self.measure_kind = measure_kind
+        first_axes = input_supp_axes[0]
+        if len(set(input_supp_axes)) == 1 and axis not in first_axes:
+            self.supp_axes = first_axes
 
 
-@_logprob.register(MeasurableJoin)
-def logprob_join(op, values, *base_rvs, **kwargs):
-    """Compute the log-likelihood graph for a `Join`."""
-    (value,) = values
-    axis = op.axis
+@node_rewriter([Join])
+def find_measurable_joins(fgraph, node):
+    if isinstance(node.op, MeasurableOp):
+        return None
 
-    base_rvs = remove_promised_valued_rvs(base_rvs)
+    components = node.inputs
+    if len(filter_measurable_variables(components)) != len(components):
+        return None
 
-    base_rv_shapes = [base_var.shape[axis] for base_var in base_rvs]
+    input_supp_axes = tuple(get_support_axes(var) for var in components)
+    if None in input_supp_axes:
+        return None
+    kinds = {get_measure_kind(var.owner_op) for var in components}
+    if len(kinds) == 1:
+        (measure_kind,) = kinds
+    else:
+        measure_kind = None if None in kinds else MeasureKind.MIXED
 
-    # We don't need the graph to be constant, just to have RandomVariables removed
-    base_rv_shapes = constant_fold(base_rv_shapes, raise_not_constant=False)
-
-    split_values = pt.split(
-        value,
-        splits_size=base_rv_shapes,
-        n_splits=len(base_rvs),
-        axis=axis,
-    )
-
-    base_rvs_to_split_values = dict(zip(base_rvs, split_values))
-    logps = [
-        _logprob_helper(base_var, split_value)
-        for base_var, split_value in base_rvs_to_split_values.items()
+    return [
+        MeasurableJoin(node.op.axis, input_supp_axes=input_supp_axes, measure_kind=measure_kind)(
+            *components
+        )
     ]
 
-    if len({logp.ndim for logp in logps}) != 1:
+
+@node_rewriter([LogprobQuery])
+def measurable_join_query(fgraph, node):
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case MeasurableJoin() as op, *components:
+            pass
+        case _:
+            return None
+
+    if len(set(components)) != len(components):
+        return None
+
+    if len({len(axes) for axes in op.input_supp_axes}) != 1:
         raise ValueError(
             "Joined logps have different number of dimensions, this can happen when "
             "joining univariate and multivariate distributions",
         )
+    if len(set(op.input_supp_axes)) != 1:
+        return None
 
-    # If the stacked variables depend on each other, we have to replace them by the respective values
-    logps = replace_rvs_by_values(logps, rvs_to_values=base_rvs_to_split_values)
+    supp_axes = op.input_supp_axes[0]
+    axis = op.axis
+    sizes = resolve_shapes([component.shape[axis] for component in components])
+    values = pt.split(value, sizes, n_splits=len(components), axis=axis)
+    replacements = {
+        client.outputs[0]: pt.cast(part, component.dtype)
+        for component, part in zip(components, values, strict=True)
+        for client, _ in fgraph.clients[component]
+        if isinstance(client.op, PromisedValuedRV)
+    }
+    if replacements:
+        components = graph_replace(components, replacements, strict=False)
 
-    # Adjust for multivariate logp fewer dimensions to the right
-    axis = min(axis, logps[0].ndim - 1)
-    join_logprob = pt.concatenate(
-        [pt.atleast_1d(logp) for logp in logps],
-        axis=axis,
-    )
+    query = node.op
+    logps = [
+        query.with_inferred_result_type(component, part, supp_axes)
+        for component, part in zip(components, values, strict=True)
+    ]
+    result_axes = query.result_axes(expr.ndim, supp_axes)
+    if axis in result_axes:
+        axis = result_axes.index(axis)
+    else:
+        # Preserve the factor layout of direct logp queries for joins along a support axis.
+        axis = min(axis, len(result_axes) - 1)
+        logps = [pt.atleast_1d(logp) for logp in logps]
+    return [pt.concatenate(logps, axis=axis)]
 
-    return join_logprob
 
-
-@node_rewriter([MakeVector, Join])
+@node_rewriter([MakeVector])
 def find_measurable_stacks(fgraph, node) -> list[TensorVariable] | None:
-    r"""Find `Joins`\s and `MakeVector`\s for which a `logprob` can be computed."""
+    """Find `MakeVector` operations for which a logprob can be computed."""
     from pymc.pytensorf import toposort_replace
 
     if isinstance(node.op, MeasurableOp):
         return None
-
-    is_join = isinstance(node.op, Join)
 
     base_vars = node.inputs
 
@@ -195,10 +265,7 @@ def find_measurable_stacks(fgraph, node) -> list[TensorVariable] | None:
     toposort_replace(temp_fgraph, replacements)  # type: ignore[arg-type]
     new_base_vars = temp_fgraph.outputs  # type: ignore[assignment]
 
-    if is_join:
-        measurable_stack = MeasurableJoin(axis=node.op.axis)(*new_base_vars)
-    else:
-        measurable_stack = MeasurableMakeVector(node.op.dtype)(*new_base_vars)
+    measurable_stack = MeasurableMakeVector(node.op.dtype)(*new_base_vars)
     assert isinstance(measurable_stack, TensorVariable)
 
     return [measurable_stack]
@@ -742,6 +809,16 @@ early_measurable_ir_rewrites_db.register(
     find_measurable_stacks,
     "basic",
     "tensor",
+)
+
+early_measurable_ir_rewrites_db.register(
+    "promise_join_values", promise_join_values, "basic", "tensor"
+)
+measurable_ir_rewrites_db.register(
+    "find_measurable_joins", find_measurable_joins, "basic", "tensor"
+)
+logprob_query_rewrites_db.register(
+    "measurable_join_query", measurable_join_query, "basic", "tensor"
 )
 
 measurable_ir_rewrites_db.register(

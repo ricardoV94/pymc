@@ -271,22 +271,15 @@ def materialize_rv_queries(fgraph, node):
     elif not query.type.is_super(result.type):
         return None
 
-    replacements = {query: result}
-    if (
-        isinstance(node.op, LogprobQuery)
-        and rv.type.is_super(value.type)
-        and all(
-            client is node or not isinstance(client.op, AbstractLogprobQuery) or idx != 0
-            for client, idx in fgraph.clients[rv]
-        )
-    ):
-        replacements[rv] = value
-    return replacements
+    return [result]
 
 
 final_ir_rewrites_db.register("materialize_rv_queries", materialize_rv_queries, "basic")
 final_ir_rewrites_db.register("remove_DiracDelta", remove_DiracDelta, "basic", "cleanup")
 final_ir_rewrites_db.register("local_remove_valued_rv", local_remove_valued_rv, "basic", "cleanup")
+final_ir_rewrites_db.register(
+    "local_remove_promised_value_rv", local_remove_promised_value_rv, "basic", "cleanup"
+)
 
 
 def rewrite_logprob_queries(

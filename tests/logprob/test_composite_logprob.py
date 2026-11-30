@@ -221,7 +221,6 @@ def test_affine_log_transform_rv():
 
 
 @pytest.mark.parametrize("reverse", (False, True))
-@pytest.mark.xfail(reason="Joint queries for Join with transformed inputs are deferred")
 def test_affine_join_interdependent(reverse):
     x = pt.random.normal(name="x")
     y_rvs = []
@@ -264,4 +263,23 @@ def test_affine_join_interdependent(reverse):
                 y2_vv: ys_vv_test[2:3],
             }
         ),
+    )
+
+
+def test_exp_of_interdependent_join_logp():
+    a = pt.exp(pt.random.normal(size=1))
+    b = a + pt.random.beta(3, 1, size=1)
+    rv = pt.exp(pt.join(0, b, a))
+    value = rv.type()
+    logps = logp(rv, value)
+    assert_no_rvs(logps)
+
+    a_value, b_value = 1.2, 1.4
+    np.testing.assert_allclose(
+        logps.eval({value: np.exp(np.array([b_value, a_value], dtype=value.dtype))}),
+        [
+            st.beta.logpdf(b_value - a_value, 3, 1) - b_value,
+            st.norm.logpdf(np.log(a_value)) - np.log(a_value) - a_value,
+        ],
+        rtol=1e-5,
     )
