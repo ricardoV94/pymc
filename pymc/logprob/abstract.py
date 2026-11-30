@@ -217,6 +217,8 @@ def get_measure_kind(rv: Variable | Op | None) -> MeasureKind | None:
 def get_support_axes(rv: TensorVariable) -> tuple[int, ...] | None:
     """Return support axes in the coordinates of the measurable tensor."""
     op = rv.owner_op
+    if (output_axes := getattr(op, "output_supp_axes", None)) is not None:
+        return output_axes[rv.owner.outputs.index(rv)]
     if (axes := getattr(op, "supp_axes", None)) is not None:
         return axes
     if (ndim_supp := getattr(op, "ndim_supp", None)) is not None:

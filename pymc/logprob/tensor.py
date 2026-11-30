@@ -40,7 +40,6 @@ from pytensor import tensor as pt
 from pytensor.assumptions.specify import SpecifyAssumptions
 from pytensor.compile.ops import DeepCopyOp
 from pytensor.graph.rewriting.basic import node_rewriter
-from pytensor.graph.traversal import ancestors
 from pytensor.scalar.basic import Cast
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.basic import Alloc, Join, MakeVector, ScalarFromTensor, Split
@@ -73,6 +72,7 @@ from pymc.logprob.utils import (
     check_potential_measurability,
     filter_measurable_variables,
     get_related_valued_nodes,
+    has_shared_measurable_ancestors,
 )
 from pymc.pytensorf import get_symbolic_rv_shapes, resolve_shapes
 
@@ -108,14 +108,8 @@ def find_measurable_stacks(fgraph, node):
     if not components or len(filter_measurable_variables(components)) != len(components):
         return None
 
-    # Each component must contribute its own logp factor.
-    seen_measurable = set()
-    for component in components:
-        for var in ancestors([component]):
-            if isinstance(var, TensorVariable) and isinstance(var.owner_op, MeasurableOp):
-                if var in seen_measurable:
-                    return None
-                seen_measurable.add(var)
+    if has_shared_measurable_ancestors(components):
+        return None
 
     kinds = {get_measure_kind(var) for var in components}
     if len(kinds) == 1:
