@@ -33,7 +33,6 @@ from pymc.testing import assert_no_rvs
         ((pt.gt, pt.ge), "logcdf", "logsf", (0.5, pt.random.normal(0, 1))),
     ],
 )
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_continuous_rv_comparison_bitwise(comparison_op, exp_logp_true, exp_logp_false, inputs):
     for op in comparison_op:
         comp_x_rv = op(*inputs)
@@ -99,7 +98,6 @@ def test_continuous_rv_comparison_bitwise(comparison_op, exp_logp_true, exp_logp
         ),
     ],
 )
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_discrete_rv_comparison_bitwise(inputs, comparison_op, exp_logp_true, exp_logp_false):
     cens_x_rv = comparison_op(*inputs)
 
@@ -125,7 +123,6 @@ def test_discrete_rv_comparison_bitwise(inputs, comparison_op, exp_logp_true, ex
     assert np.isclose(logp_fn_not(0), exp_logp_true(3))
 
 
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_potentially_measurable_operand():
     x_rv = pt.random.normal(2)
     z_rv = pt.random.normal(x_rv)
