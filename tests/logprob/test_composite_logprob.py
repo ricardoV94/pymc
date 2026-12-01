@@ -47,7 +47,6 @@ from pymc.logprob.rewriting import rewrite_logprob_queries
 from pymc.testing import assert_no_rvs
 
 
-@pytest.mark.xfail(reason="Indexed mixture dispatch cannot evaluate a clipped component query")
 def test_scalar_clipped_mixture():
     x = pt.clip(pt.random.normal(loc=1), 0.5, 1.5)
     x.name = "x"

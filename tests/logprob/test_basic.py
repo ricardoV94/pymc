@@ -984,7 +984,6 @@ class TestTransformedConditionalLogp:
         )
 
     @pytest.mark.filterwarnings("error")
-    @pytest.mark.xfail(reason="Queries for the discrete mixture index are deferred")
     def test_mixture_transform(self):
         """Make sure that non-`RandomVariable` `MeasurableOp` variables can be transformed.
 

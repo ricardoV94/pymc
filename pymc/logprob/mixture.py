@@ -68,8 +68,6 @@ from pymc.logprob.abstract import (
     MeasurableElemwise,
     MeasurableOp,
     MeasureKind,
-    _logprob,
-    _logprob_helper,
     get_measure_kind,
     get_support_axes,
 )
@@ -213,19 +211,27 @@ def rv_pull_down(x: TensorVariable) -> TensorVariable:
 class MixtureRV(MeasurableOp, Op):
     """A placeholder used to specify a log-likelihood for a mixture sub-graph."""
 
-    __props__ = ("join_axis", "indices_end_idx", "out_dtype", "out_broadcastable", "idx_list")
+    __props__ = (
+        "join_axis",
+        "indices_end_idx",
+        "out_type",
+        "idx_list",
+        "supp_axes",
+        "measure_kind",
+    )
 
-    def __init__(self, join_axis, indices_end_idx, out_dtype, out_broadcastable, idx_list):
+    def __init__(self, join_axis, indices_end_idx, out_type, idx_list, *, supp_axes, measure_kind):
         super().__init__()
         # `None` when the components were stacked via `MakeVector`
         self.join_axis = join_axis
         self.indices_end_idx = indices_end_idx
-        self.out_dtype = out_dtype
-        self.out_broadcastable = out_broadcastable
+        self.out_type = out_type
         self.idx_list = tuple(idx_list)
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
     def make_node(self, *inputs):
-        return Apply(self, list(inputs), [TensorType(self.out_dtype, self.out_broadcastable)()])
+        return Apply(self, list(inputs), [self.out_type()])
 
     def perform(self, node, inputs, outputs):
         raise NotImplementedError("This is a stand-in Op.")  # pragma: no cover
@@ -285,31 +291,58 @@ def find_measurable_index_mixture(fgraph, node):
     if mixture_rvs is None:
         return None
 
-    if set(filter_measurable_variables(mixture_rvs)) != set(mixture_rvs):
+    if len(filter_measurable_variables(mixture_rvs)) != len(mixture_rvs):
         return None
+
+    branch_axes = tuple(map(get_support_axes, mixture_rvs))
+    if None in branch_axes:
+        return None
+    component_supp_axes = set().union(*branch_axes)
+    if join_axis is not None:
+        join_axis %= mixture_rvs[0].ndim
+        if any(rv.type.shape[join_axis] != 1 for rv in mixture_rvs):
+            return None
+    axis = 0 if join_axis is None else join_axis
+    if axis >= len(idx_list) or not isinstance(idx_list[axis], int):
+        return None
+    if axis in component_supp_axes:
+        return None
+    if component_supp_axes and (len(mixing_indices) != 1 or mixing_indices[0].ndim != 0):
+        return None
+    supp_axes = tuple(sorted(a - (a > axis) for a in component_supp_axes))
+    kinds = {get_measure_kind(rv) for rv in mixture_rvs}
+    if len(kinds) == 1:
+        (measure_kind,) = kinds
+    else:
+        measure_kind = None if None in kinds else MeasureKind.MIXED
 
     # Replace this sub-graph with a `MixtureRV`
     mix_op = MixtureRV(
         join_axis,
         len(mixing_indices),
-        old_mixture_rv.dtype,
-        old_mixture_rv.broadcastable,
+        old_mixture_rv.type,
         idx_list=idx_list,
+        supp_axes=supp_axes,
+        measure_kind=measure_kind,
     )
     new_mixture_rv = mix_op(*mixing_indices, *mixture_rvs)
 
     return [new_mixture_rv]
 
 
-@_logprob.register(MixtureRV)
-def logprob_MixtureRV(op, values, *inputs: TensorVariable | slice | None, name=None, **kwargs):
-    (value,) = values
+@node_rewriter([LogprobQuery])
+def measurable_index_mixture_query(fgraph, node):
+    expr, value = node.inputs
+    op = expr.owner_op
+    if not isinstance(op, MixtureRV):
+        return None
 
+    inputs = expr.owner.inputs
     join_axis = op.join_axis
     flat_indices = inputs[: op.indices_end_idx]
-    comp_rvs = cast(TensorVariable, inputs[op.indices_end_idx :])
+    comp_rvs = inputs[op.indices_end_idx :]
 
-    assert len(flat_indices) > 0
+    query = LogprobQuery(node.op.infer_result_type(expr, value, op.supp_axes))
 
     # Use flat_indices (tensor variables only) for the scalar vs advanced check.
     # Slices in idx_list don't indicate advanced indexing.
@@ -331,7 +364,7 @@ def logprob_MixtureRV(op, values, *inputs: TensorVariable | slice | None, name=N
         full_indices = unflatten_index_variables(list(flat_indices), op.idx_list)
         bcast_indices = expand_indices(full_indices, original_shape)
 
-        logp_val = pt.empty(bcast_indices[0].shape)
+        logp_val = pt.empty(bcast_indices[0].shape, dtype=query.result_type.dtype)
 
         for m, rv in enumerate(comp_rvs):
             idx_m_on_axis = pt.nonzero(pt.eq(bcast_indices[join_axis_val], m))
@@ -339,41 +372,42 @@ def logprob_MixtureRV(op, values, *inputs: TensorVariable | slice | None, name=N
                 v[idx_m_on_axis] for i, v in enumerate(bcast_indices) if i != join_axis_val
             )
             # Drop superfluous join dimension
-            rv = rv[0]
+            rv = rv[(slice(None),) * join_axis_val + (0,)]
             # TODO: Do we really need to do this now?
             # Could we construct this form earlier and
             # do the lifting for everything at once, instead of
             # this intentional one-off?
             rv_m = rv_pull_down(rv[m_indices] if m_indices else rv)
             val_m = value[idx_m_on_axis]
-            logp_m = _logprob_helper(rv_m, val_m)
+            # Masked indexing gives one batch entry per selected observation.
+            logp_m = LogprobQuery(TensorType(query.result_type.dtype, shape=val_m.type.shape))(
+                rv_m, val_m
+            )
             logp_val = pt.set_subtensor(logp_val[idx_m_on_axis], logp_m)
 
     else:
-        # FIXME: This logprob implementation does not support mixing across distinct components,
-        # but we sometimes use it, because MixtureRV does not keep information about at which
-        # dimension scalar indexing actually starts
-
         # If the stacking operation expands the component RVs, we have
         # to expand the value and later squeeze the logprob for everything
         # to work correctly
-        join_axis_val = join_axis
-
-        if join_axis_val is not None:
-            value = pt.expand_dims(value, axis=join_axis_val)
+        component_supp_axes = op.supp_axes
+        squeeze_axis = None
+        if join_axis is not None:
+            value = pt.expand_dims(value, axis=join_axis)
+            component_supp_axes = tuple(axis + (axis >= join_axis) for axis in op.supp_axes)
+            squeeze_axis = query.result_axes(value.ndim, component_supp_axes).index(join_axis)
 
         logp_val = 0.0
         for i, comp_rv in enumerate(comp_rvs):
-            comp_logp = _logprob_helper(comp_rv, value)
-            if join_axis_val is not None:
-                comp_logp = pt.squeeze(comp_logp, axis=join_axis_val)
+            comp_logp = _mixture_branch_query(query, comp_rv, value, component_supp_axes)
+            if squeeze_axis is not None:
+                comp_logp = pt.squeeze(comp_logp, axis=squeeze_axis)
             logp_val += ifelse(
                 pt.eq(flat_indices[0], i),
                 comp_logp,
                 pt.zeros_like(comp_logp),
             )
 
-    return logp_val
+    return [logp_val]
 
 
 def _mixture_branch_query(query, branch, value, output_supp_axes):
@@ -505,6 +539,9 @@ def measurable_conditional_mixture_query(fgraph, node):
 
 measurable_ir_rewrites_db.register(
     "find_measurable_index_mixture", find_measurable_index_mixture, "basic", "mixture"
+)
+logprob_query_rewrites_db.register(
+    "measurable_index_mixture_query", measurable_index_mixture_query, "basic", "mixture"
 )
 measurable_ir_rewrites_db.register(
     "find_measurable_switch_mixture", find_measurable_switch_mixture, "basic", "mixture"

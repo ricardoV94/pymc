@@ -152,7 +152,6 @@ def test_mixture_basics():
         (np.array([0.1, 0.9], dtype=pytensor.config.floatX), (2, 3), False),
     ],
 )
-@pytest.mark.xfail(reason="Queries for the discrete mixture index are deferred")
 def test_hetero_mixture_binomial(p_val, size, supported):
     X_rv = pt.random.normal(0, 1, size=size, name="X")
     Y_rv = pt.random.gamma(0.5, scale=2.0, size=size, name="Y")
@@ -232,9 +231,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Degenerate vector mixture components, scalar index along join axis
         pytest.param(
@@ -256,9 +252,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Degenerate vector mixture components, scalar index along join axis (axis=1)
         pytest.param(
@@ -280,9 +273,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (slice(None),),
             1,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, scalar index along the join axis
         pytest.param(
@@ -304,9 +294,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, scalar index along the join axis (axis=1)
         pytest.param(
@@ -328,9 +315,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (slice(None),),
             1,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, scalar index that mixes across components
         pytest.param(
@@ -378,9 +362,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # All the tests below rely on AdvancedIndexing, which is not supported at the moment
         # See https://github.com/pymc-devs/pymc/issues/6398
@@ -404,9 +385,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, vector index along first axis
         pytest.param(
@@ -428,9 +406,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (slice(None),),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, vector index along last axis
         pytest.param(
@@ -452,9 +427,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (slice(None),),
             1,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components (with degenerate vector parameters), vector index along first axis
         pytest.param(
@@ -476,9 +448,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components (with vector parameters), vector index along first axis
         pytest.param(
@@ -500,9 +469,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components (with vector parameters), vector index along first axis, implicit sizes
         pytest.param(
@@ -524,9 +490,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Matrix mixture components, matrix index
         pytest.param(
@@ -548,9 +511,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector components, matrix indexing (constant along first dimension, then random)
         pytest.param(
@@ -572,9 +532,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (np.arange(5),),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, tensor3 indexing (constant along first dimension, then degenerate, then random)
         pytest.param(
@@ -596,9 +553,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (np.arange(5), None),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
     ],
 )
@@ -674,7 +628,9 @@ def test_hetero_mixture_categorical(
         index_logps = scipy_logprob(i_val, p_val)
         exp_obs_logps = component_logps + index_logps[(Ellipsis,) + (None,) * join_axis]
 
-        m_val = np.stack([x_val, y_val, z_val], axis=join_axis)[indices_val]
+        m_val = np.asarray(
+            np.stack([x_val, y_val, z_val], axis=join_axis)[indices_val], dtype=m_vv.dtype
+        )
 
         I_logp_vals = I_logp_fn(p_val, i_val)
         M_logp_vals = M_logp_fn(m_val, i_val)
@@ -860,6 +816,15 @@ def test_expand_indices_single_indices(A_parts, indices):
     exp_res = A[indices].eval()
     res = A[full_indices].eval()
     assert np.array_equal(res, exp_res)
+
+
+def test_indexed_mixture_singleton_index():
+    index = pt.vector("index", dtype="int64", shape=(1,))
+    rv = pt.stack([pt.random.normal(-3), pt.random.normal(3)])[index]
+    value = rv.type()
+    term = logp(rv, value)
+    sample = np.array([0.25], dtype=value.dtype)
+    np.testing.assert_allclose(term.eval({index: [1], value: sample}), sp.norm(3).logpdf(sample))
 
 
 @pytest.mark.xfail(reason="Queries for the discrete mixture index are deferred")
