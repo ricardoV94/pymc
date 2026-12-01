@@ -39,7 +39,7 @@ from pymc.distributions.distribution import (
 )
 from pymc.distributions.shape_utils import _change_dist_size, rv_size_is_none
 from pymc.exceptions import BlockModelAccessError
-from pymc.logprob.abstract import _logcdf, _logprob
+from pymc.logprob.abstract import MeasureKind, _logcdf, _logprob
 from pymc.pytensorf import collect_default_updates
 
 
@@ -262,6 +262,7 @@ class _CustomSymbolicDist(Distribution):
         size=None,
         signature: str,
         class_name: str,
+        measure_kind: MeasureKind | None = None,
         rng=None,
     ):
         from pymc.model.core import new_or_existing_block_model_access
@@ -344,6 +345,7 @@ class _CustomSymbolicDist(Distribution):
                 inputs=[*dummy_params, *rngs],
                 outputs=[dummy_rv, *rngs_updates],
                 extended_signature=extended_signature,
+                measure_kind=measure_kind,
             )
             new_rv = new_rv_op(new_size, *dist_params, *rngs)
 
@@ -363,6 +365,7 @@ class _CustomSymbolicDist(Distribution):
             inputs=inputs,
             outputs=outputs,
             extended_signature=extended_signature,
+            measure_kind=measure_kind,
         )
         if rng is not None:
             # User passed an RNG, use that if the graph only required one, raise otherwise
@@ -571,6 +574,9 @@ class CustomDist:
     class_name : str
         Name for the class which will wrap the CustomDist methods. When not specified,
         it will be given the name of the model variable.
+    measure_kind : MeasureKind, optional
+        For a symbolic ``dist``, declare its measure for logprob rewrites such as
+        truncation. Use a ``MeasureKind`` from ``pymc.logprob.abstract``.
     kwargs :
         Extra keyword arguments are passed to the parent's class ``__new__`` method.
 
