@@ -60,8 +60,6 @@ from pymc.logprob.abstract import (
     MeasurableElemwise,
     MeasurableOp,
     MeasureKind,
-    _logprob,
-    _logprob_helper,
     get_measure_kind,
     get_support_axes,
 )
@@ -70,7 +68,6 @@ from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewr
 from pymc.logprob.utils import (
     check_potential_measurability,
     filter_measurable_variables,
-    get_related_valued_nodes,
     has_shared_measurable_ancestors,
 )
 from pymc.pytensorf import get_symbolic_rv_shapes, resolve_shapes
@@ -321,77 +318,40 @@ def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
 class MeasurableBroadcast(MeasurableOp, Alloc):
     """A placeholder used to specify a log-likelihood for a broadcast sub-graph."""
 
+    __props__ = (*Alloc.__props__, "broadcast_axes", "supp_axes", "measure_kind")
 
-@_logprob.register(MeasurableBroadcast)
-def broadcast_logprob(op, values, rv, *shape, **kwargs):
-    """Log-probability expression for (statically-)broadcasted RV.
+    def __init__(self, *, broadcast_axes, supp_axes, measure_kind):
+        super().__init__()
+        self.broadcast_axes = broadcast_axes
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
-    The probability is the same as the base RV, if no broadcasting had happened.
-    The broadcast dimensions are degenerate copies of the base entries, so they are
-    consumed like support dimensions and disappear from the logp:
 
-    ``logp(broadcast_to(normal(size=(3, 1)), (2, 3, 4)), zeros((2, 3, 4))) == logp(normal(size=(3,)), zeros((3,)))``
+@node_rewriter([LogprobQuery])
+def measurable_broadcast_query(fgraph, node):
+    expr, value = node.inputs
+    op = expr.owner_op
+    if not isinstance(op, MeasurableBroadcast):
+        return None
 
-    And zero if the value couldn't have possibly originated via broadcasting:
+    rv, *shape = expr.owner.inputs
+    offset = expr.ndim - rv.ndim
+    indices = tuple(0 if axis in op.broadcast_axes else slice(None) for axis in range(expr.ndim))
+    # Keep the original singleton axes when passing values back to the base RV.
+    input_broadcast_axes = tuple(axis - offset for axis in op.broadcast_axes if axis >= offset)
+    rv_value = pt.expand_dims(value[indices], axis=input_broadcast_axes)
 
-    ``logp(broadcast_to(normal(size=(1,)), (3,)), [1, 2, 3]) == -np.inf``
-
-    The consistency check is elementwise over the base variable's batch dimensions,
-    so entries that were not broadcast from each other keep their own logp.
-    """
-    [value] = values
-
-    n_new_dims = len(shape) - rv.ndim
-    assert n_new_dims >= 0
-
-    # Enumerate broadcasted dims
-    expanded_dims = tuple(range(n_new_dims))
-    broadcast_dims = tuple(
-        i + n_new_dims
-        for i, (v_bcast, rv_bcast) in enumerate(
-            zip(value.broadcastable[n_new_dims:], rv.broadcastable)
-        )
-        if (not v_bcast) and rv_bcast
-    )
-
-    # "Unbroadcast" value via indexing.
-    # All entries in the broadcasted dimensions should be the same, so we simply select
-    # the first of each. Broadcast dims are re-inserted with expand_dims (rather than
-    # sliced with `0:1`) so they are statically known to be broadcastable.
-    indices = []
-    for i in range(value.ndim):
-        # Remove expanded and broadcasted (but not expanded) dims
-        if i in expanded_dims or i in broadcast_dims:
-            indices.append(0)
-        else:
-            indices.append(slice(None))
-
-    unbroadcast_value = value[tuple(indices)]
-    # The base variable still carries the broadcast dims (with length 1); they are
-    # re-inserted with expand_dims so they are statically known to be broadcastable
-    rv_value = unbroadcast_value
-    if broadcast_dims:
-        rv_value = pt.expand_dims(rv_value, tuple(d - n_new_dims for d in broadcast_dims))
-    logp = _logprob_helper(rv, rv_value)
-
-    # The broadcast dims are consumed like support dims and disappear from the logp
-    core_ndim = rv_value.ndim - logp.ndim
-    squeeze_axes = tuple(d - n_new_dims for d in broadcast_dims if (d - n_new_dims) < logp.ndim)
+    query = node.op
+    input_supp_axes = get_support_axes(rv)
+    logp = query.with_inferred_result_type(rv, rv_value, input_supp_axes)
+    result_axes = query.result_axes(rv.ndim, input_supp_axes)
+    squeeze_axes = tuple(i for i, axis in enumerate(result_axes) if axis in input_broadcast_axes)
     if squeeze_axes:
         logp = pt.squeeze(logp, axis=squeeze_axes)
 
-    # Check that dependent values were indeed identical, by comparing with a re-broadcasted value.
-    # The check is reduced only over the expanded/broadcast dimensions (and any support
-    # dimensions consumed by the base logp), so unrelated batch entries do not
-    # contaminate each other.
-    # Note: This could fail due to float-precision issues.
-    # If that proves to be a problem we should switch to `pt.allclose`
     valid_value = pt.broadcast_to(rv_value, shape)
-    core_dims = tuple(range(value.ndim - core_ndim, value.ndim))
-    reduced_dims = tuple(sorted({*expanded_dims, *broadcast_dims, *core_dims}))
-    check = pt.all(pt.eq(value, valid_value), axis=reduced_dims)
-
-    return pt.switch(check, logp, -np.inf)
+    check = pt.all(pt.eq(value, valid_value), axis=op.supp_axes)
+    return [pt.switch(check, logp, -np.inf)]
 
 
 @node_rewriter([Alloc])
@@ -400,25 +360,35 @@ def find_measurable_broadcast(fgraph, node):
     if isinstance(node.op, MeasurableOp):
         return None
 
-    base_rv, *shape = node.inputs
-
-    if not filter_measurable_variables([base_rv]):
+    rv, *shape = node.inputs
+    if not filter_measurable_variables([rv]) or check_potential_measurability(shape):
         return None
 
-    if check_potential_measurability(shape):
+    # Transforms of repeated draws would need a Jacobian per original entry.
+    [out] = node.outputs
+    if not any(isinstance(client.op, LogprobQuery) and i == 0 for client, i in fgraph.clients[out]):
         return None
 
-    # The broadcast dimensions are degenerate copies of the base variable's entries.
-    # Without meta information about the support axes, other rewrites would treat the
-    # copies as independent entries (e.g., counting the jacobian of a transform once
-    # per copy), so the broadcast is only claimed when directly valued, where no other
-    # rewrite needs to reason about the returned logp.
-    # TODO: When we include the support axis as meta information in each intermediate
-    #  MeasurableVariable, we can lift this restriction (see https://github.com/pymc-devs/pymc/issues/6360)
-    if not any(get_related_valued_nodes(fgraph, node)):
+    input_supp_axes = get_support_axes(rv)
+    if input_supp_axes is None:
         return None
 
-    return [MeasurableBroadcast()(base_rv, *shape)]
+    offset = out.ndim - rv.ndim
+    broadcast_axes = (
+        *range(offset),
+        *(
+            axis
+            for axis, (input_length, output_length) in enumerate(
+                zip(rv.type.shape, out.type.shape[offset:], strict=True), start=offset
+            )
+            if input_length == 1 and output_length != 1
+        ),
+    )
+    supp_axes = tuple(sorted(set(broadcast_axes) | {offset + axis for axis in input_supp_axes}))
+    op = MeasurableBroadcast(
+        broadcast_axes=broadcast_axes, supp_axes=supp_axes, measure_kind=get_measure_kind(rv)
+    )
+    return [op(rv, *shape)]
 
 
 class MeasurableCast(MeasurableElemwise):
@@ -763,4 +733,7 @@ measurable_ir_rewrites_db.register(
     find_measurable_broadcast,
     "basic",
     "tensor",
+)
+logprob_query_rewrites_db.register(
+    "measurable_broadcast_query", measurable_broadcast_query, "basic", "tensor"
 )

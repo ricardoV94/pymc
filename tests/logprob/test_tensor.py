@@ -52,7 +52,6 @@ from pymc.logprob.rewriting import logprob_rewrites_db
 from pymc.testing import assert_no_rvs
 
 
-@pytest.mark.xfail(reason="Broadcast queries that change the rank of the density are deferred")
 def test_bcast_rv_logp():
     """Test that derived logp for broadcasted RV is correct"""
 
@@ -618,7 +617,6 @@ class TestMeasurableSplit:
         np.testing.assert_allclose(logp_x3_eval, st.norm.logpdf(x_parts_test[2], loc=[3, 4]))
 
 
-@pytest.mark.xfail(reason="Broadcast queries that change the rank of the density are deferred")
 def test_measurable_broadcast():
     b_shape = pt.vector("b_shape", shape=(3,), dtype=int)
 
@@ -660,7 +658,6 @@ def test_measurable_broadcast():
     )
 
 
-@pytest.mark.xfail(reason="Broadcast queries on multivariate RVs are deferred")
 def test_measurable_broadcast_multivariate():
     x = pt.random.dirichlet(pt.ones(3), size=(1,))
     bcast_x = pt.broadcast_to(x, (5, 3))
