@@ -51,6 +51,8 @@ from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.type import TensorType, discrete_dtypes, float_dtypes
 from pytensor.tensor.utils import broadcast_static_dim_lengths
+from pytensor.xtensor.math import log1mexp as xtensor_log1mexp
+from pytensor.xtensor.type import XTensorVariable
 
 
 @singledispatch
@@ -142,7 +144,9 @@ def _logccdf_helper(rv, value):
         logccdf = _logccdf(rv.owner.op, value, *rv.owner.inputs)
     except NotImplementedError:
         logcdf = _logcdf_helper(rv, value)
-        logccdf = log1mexp(logcdf)
+        logccdf = (
+            xtensor_log1mexp(logcdf) if isinstance(logcdf, XTensorVariable) else log1mexp(logcdf)
+        )
 
     if rv.name:
         logccdf.name = f"{rv.name}_logccdf"

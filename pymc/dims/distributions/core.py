@@ -16,7 +16,7 @@ from itertools import chain
 from typing import Any, cast
 
 from pytensor.compile.builders import OpFromGraph
-from pytensor.graph import node_rewriter
+from pytensor.graph import Apply, Op, node_rewriter
 from pytensor.graph.basic import Variable
 from pytensor.graph.rewriting.basic import in2out
 from pytensor.tensor import TensorVariable
@@ -41,14 +41,11 @@ from pymc.distributions.shape_utils import DimsWithEllipsis, convert_dims_with_e
 from pymc.logprob.abstract import (
     AbstractLogprobQuery,
     MeasurableOp,
-    _icdf,
-    _logccdf,
-    _logcdf,
-    _logprob,
     get_measure_kind,
     get_support_axes,
 )
 from pymc.logprob.rewriting import (
+    final_ir_rewrites_db,
     logprob_query_rewrites_db,
     logprob_rewrites_db,
     measurable_ir_rewrites_db,
@@ -235,8 +232,12 @@ class MeasurableTensorFromXTensor(MeasurableOp, TensorFromXTensor):
     of a Censored distribution.
     """
 
-    # Some logprob implementations use the name of the base RV Op
-    name = None
+    __props__ = ("supp_axes", "measure_kind")  # type: ignore[assignment]
+
+    def __init__(self, *, supp_axes, measure_kind):
+        super().__init__()
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
 
 @node_rewriter([TensorFromXTensor])
@@ -245,49 +246,65 @@ def find_measurable_tensor_from_xtensor(fgraph, node) -> list[TensorVariable] | 
         return None
     if not filter_measurable_variables(node.inputs):
         return None
-    return [cast(TensorVariable, MeasurableTensorFromXTensor()(*node.inputs))]
+    [rv] = node.inputs
+    op = MeasurableTensorFromXTensor(
+        supp_axes=get_support_axes(rv), measure_kind=get_measure_kind(rv)
+    )
+    return [cast(TensorVariable, op(rv))]
 
 
-def _lower_logp_term(term, x_dims: tuple[str, ...]) -> TensorVariable:
-    # Order the xtensor logp term by the positional layout of the value
+class TensorFromXTensorQueryResult(Op):
+    """Convert a named query's result once its density layout is known."""
+
+    __props__ = ("dims", "result_type")
+
+    def __init__(self, dims, result_type):
+        self.dims = dims
+        self.result_type = result_type
+
+    def make_node(self, term):
+        return Apply(self, [term], [self.result_type()])
+
+    def perform(self, node, inputs, output_storage):
+        raise NotImplementedError("Query result conversion must be resolved before evaluation")
+
+
+@node_rewriter([AbstractLogprobQuery])
+def measurable_tensor_from_xtensor_query(fgraph, node):
+    expr, value = node.inputs
+    match expr.owner_op_and_inputs:
+        case MeasurableTensorFromXTensor(), rv:
+            pass
+        case _:
+            return None
+
+    value_xt = xtensor_from_tensor(value, dims=rv.dims)
+    child_query = type(node.op)()(rv, value_xt)
+    return [TensorFromXTensorQueryResult(rv.dims, node.outputs[0].type)(child_query)]
+
+
+@node_rewriter([TensorFromXTensorQueryResult])
+def lower_xtensor_query_result(fgraph, node):
+    [term] = node.inputs
     if isinstance(term, XTensorVariable):
-        term = term.transpose(*(dim for dim in x_dims if dim in term.type.dims)).values
-    return term
+        term = term.transpose(*(dim for dim in node.op.dims if dim in term.dims)).values
+    elif not isinstance(term, TensorVariable):
+        return None
 
-
-@_logprob.register(MeasurableTensorFromXTensor)
-def measurable_tensor_from_xtensor_logprob(op, values, x, **kwargs):
-    [value] = values
-    value_xt = xtensor_from_tensor(value, dims=x.type.dims)
-    logp = _logprob(x.owner.op, (value_xt,), *x.owner.inputs, **kwargs)
-    if isinstance(logp, tuple | list):
-        [logp] = logp
-    return _lower_logp_term(logp, x.type.dims)
-
-
-@_logcdf.register(MeasurableTensorFromXTensor)
-def measurable_tensor_from_xtensor_logcdf(op, value, x, **kwargs):
-    value_xt = xtensor_from_tensor(value, dims=x.type.dims)
-    logcdf = _logcdf(x.owner.op, value_xt, *x.owner.inputs, **kwargs)
-    return _lower_logp_term(logcdf, x.type.dims)
-
-
-@_logccdf.register(MeasurableTensorFromXTensor)
-def measurable_tensor_from_xtensor_logccdf(op, value, x, **kwargs):
-    value_xt = xtensor_from_tensor(value, dims=x.type.dims)
-    logccdf = _logccdf(x.owner.op, value_xt, *x.owner.inputs, **kwargs)
-    return _lower_logp_term(logccdf, x.type.dims)
-
-
-@_icdf.register(MeasurableTensorFromXTensor)
-def measurable_tensor_from_xtensor_icdf(op, value, x, **kwargs):
-    value_xt = xtensor_from_tensor(value, dims=x.type.dims)
-    icdf = _icdf(x.owner.op, value_xt, *x.owner.inputs, **kwargs)
-    return _lower_logp_term(icdf, x.type.dims)
+    result_type = node.op.result_type
+    if isinstance(result_type, TensorType):
+        term = result_type.filter_variable(term.astype(result_type.dtype))
+    return [term]
 
 
 measurable_ir_rewrites_db.register(
     "measurable_tensor_from_xtensor", find_measurable_tensor_from_xtensor, "basic", "xtensor"
+)
+logprob_query_rewrites_db.register(
+    "measurable_tensor_from_xtensor_query", measurable_tensor_from_xtensor_query, "basic", "xtensor"
+)
+final_ir_rewrites_db.register(
+    "lower_xtensor_query_result", lower_xtensor_query_result, "basic", "xtensor"
 )
 
 
