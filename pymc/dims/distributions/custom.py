@@ -28,7 +28,7 @@ from pymc.dims.distributions.core import DimDistribution, DimSymbolicRandomVaria
 from pymc.distributions.custom import CustomDist as TensorCustomDist
 from pymc.distributions.custom import default_not_implemented
 from pymc.distributions.distribution import _support_point
-from pymc.logprob.abstract import _logcdf, _logprob
+from pymc.logprob.abstract import MeasureKind, _logcdf, _logprob
 from pymc.model.core import new_or_existing_block_model_access
 from pymc.pytensorf import collect_default_updates
 
@@ -95,6 +95,11 @@ class CustomDist(DimDistribution):
     variable and all the params are ``XTensorVariable`` with named dims, and
     the functions may return an ``XTensorVariable`` (or a plain tensor).
 
+    Set ``measure_kind`` to a ``MeasureKind`` from ``pymc.logprob.abstract`` to
+    declare the measure for rewrites such as censoring. Core dimensions
+    present in the distribution output are support dimensions. Pass
+    ``core_dims=()`` to declare scalar support.
+
     A distribution can also be defined without ``dist``, through ``logp``
     (and/or ``logcdf``, ``support_point``). The random graph is then a
     placeholder with the extra dims and the batch dims of the parameters,
@@ -147,6 +152,7 @@ class CustomDist(DimDistribution):
         dtype: str = "floatX",
         class_name: str = "CustomDist",
         core_dims: str | Sequence[str] | None = None,
+        measure_kind: MeasureKind | None = None,
         extra_dims: dict[str, Any] | None = None,
         rng=None,
         # The next rng is always returned; the argument exists only while
@@ -154,8 +160,10 @@ class CustomDist(DimDistribution):
         return_next_rng: bool = True,
     ):
         assert return_next_rng, "return_next_rng=False is not supported"
-        # core_dims is not needed: all dims, core or batched, are known from
-        # the dist function output.
+        if isinstance(core_dims, str):
+            core_dims = (core_dims,)
+        elif core_dims is not None:
+            core_dims = tuple(core_dims)
         xtensor_params = [cls._as_xtensor(p) for p in dist_params]
         extra_dims = extra_dims or {}
         extra_dim_names = tuple(extra_dims)
@@ -183,6 +191,10 @@ class CustomDist(DimDistribution):
                 "`extra_dims` argument, as in "
                 "`pmd.Normal.dist(mu, sigma, dim_lengths=extra_dims)`."
             )
+
+        supp_axes = None
+        if core_dims is not None:
+            supp_axes = tuple(axis for axis, dim in enumerate(rv.dims) if dim in core_dims)
 
         # Pipe a single RNG through the inner random operations, chaining each
         # one onto the state left by the previous, so that the Op has one RNG
@@ -214,6 +226,8 @@ class CustomDist(DimDistribution):
                 logcdf=logcdf,
                 support_point=support_point,
                 class_name=class_name,
+                core_dims=core_dims,
+                measure_kind=measure_kind,
                 extra_dims=extra_dims,
                 rng=rng,
             )
@@ -260,6 +274,8 @@ class CustomDist(DimDistribution):
             inputs=[*dummy_params, *dummy_extra_lengths, dummy_rng],
             outputs=[rv, next_rng],
             extra_dims=extra_dim_names,
+            measure_kind=measure_kind,
+            supp_axes=supp_axes,
         )
         if rng is None:
             rng = shared_rng(seed=None)

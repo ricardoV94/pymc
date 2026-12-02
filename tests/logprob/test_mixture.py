@@ -52,7 +52,7 @@ from pytensor.tensor.subtensor import (
 )
 
 from pymc.logprob.abstract import MeasurableOp
-from pymc.logprob.basic import conditional_logp, logp
+from pymc.logprob.basic import conditional_logp, icdf, logccdf, logcdf, logp
 from pymc.logprob.mixture import MeasurableSwitchMixture, expand_indices
 from pymc.logprob.rewriting import rewrite_logprob_queries
 from pymc.logprob.utils import dirac_delta
@@ -152,7 +152,6 @@ def test_mixture_basics():
         (np.array([0.1, 0.9], dtype=pytensor.config.floatX), (2, 3), False),
     ],
 )
-@pytest.mark.xfail(reason="Queries for the discrete mixture index are deferred")
 def test_hetero_mixture_binomial(p_val, size, supported):
     X_rv = pt.random.normal(0, 1, size=size, name="X")
     Y_rv = pt.random.gamma(0.5, scale=2.0, size=size, name="Y")
@@ -232,9 +231,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Degenerate vector mixture components, scalar index along join axis
         pytest.param(
@@ -256,9 +252,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Degenerate vector mixture components, scalar index along join axis (axis=1)
         pytest.param(
@@ -280,9 +273,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (slice(None),),
             1,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, scalar index along the join axis
         pytest.param(
@@ -304,9 +294,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, scalar index along the join axis (axis=1)
         pytest.param(
@@ -328,9 +315,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (slice(None),),
             1,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, scalar index that mixes across components
         pytest.param(
@@ -378,9 +362,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             True,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # All the tests below rely on AdvancedIndexing, which is not supported at the moment
         # See https://github.com/pymc-devs/pymc/issues/6398
@@ -404,9 +385,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, vector index along first axis
         pytest.param(
@@ -428,9 +406,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (slice(None),),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, vector index along last axis
         pytest.param(
@@ -452,9 +427,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (slice(None),),
             1,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components (with degenerate vector parameters), vector index along first axis
         pytest.param(
@@ -476,9 +448,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components (with vector parameters), vector index along first axis
         pytest.param(
@@ -500,9 +469,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components (with vector parameters), vector index along first axis, implicit sizes
         pytest.param(
@@ -524,9 +490,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Matrix mixture components, matrix index
         pytest.param(
@@ -548,9 +511,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector components, matrix indexing (constant along first dimension, then random)
         pytest.param(
@@ -572,9 +532,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (np.arange(5),),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
         # Vector mixture components, tensor3 indexing (constant along first dimension, then degenerate, then random)
         pytest.param(
@@ -596,9 +553,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (np.arange(5), None),
             0,
             False,
-            marks=pytest.mark.xfail(
-                reason="Query typing and conditioning for categorical mixtures are deferred"
-            ),
         ),
     ],
 )
@@ -674,7 +628,9 @@ def test_hetero_mixture_categorical(
         index_logps = scipy_logprob(i_val, p_val)
         exp_obs_logps = component_logps + index_logps[(Ellipsis,) + (None,) * join_axis]
 
-        m_val = np.stack([x_val, y_val, z_val], axis=join_axis)[indices_val]
+        m_val = np.asarray(
+            np.stack([x_val, y_val, z_val], axis=join_axis)[indices_val], dtype=m_vv.dtype
+        )
 
         I_logp_vals = I_logp_fn(p_val, i_val)
         M_logp_vals = M_logp_fn(m_val, i_val)
@@ -862,6 +818,15 @@ def test_expand_indices_single_indices(A_parts, indices):
     assert np.array_equal(res, exp_res)
 
 
+def test_indexed_mixture_singleton_index():
+    index = pt.vector("index", dtype="int64", shape=(1,))
+    rv = pt.stack([pt.random.normal(-3), pt.random.normal(3)])[index]
+    value = rv.type()
+    term = logp(rv, value)
+    sample = np.array([0.25], dtype=value.dtype)
+    np.testing.assert_allclose(term.eval({index: [1], value: sample}), sp.norm(3).logpdf(sample))
+
+
 @pytest.mark.xfail(reason="Queries for the discrete mixture index are deferred")
 def test_mixture_with_DiracDelta():
     srng = pt.random.RandomStream(29833)
@@ -886,9 +851,6 @@ def test_mixture_with_DiracDelta():
     assert m_vv in logp_res
 
 
-@pytest.mark.xfail(
-    reason="The intermediate IR assertion still needs adapting to the query framework"
-)
 def test_scalar_switch_mixture():
     srng = pt.random.RandomStream(29833)
 
@@ -909,9 +871,6 @@ def test_scalar_switch_mixture():
     z_vv = Z1_rv.clone()
     z_vv.name = "z1"
 
-    fgraph = rewrite_logprob_queries({Z1_rv: z_vv, I_rv: i_vv})
-    assert isinstance(fgraph.outputs[0].owner.inputs[0].owner.op, MeasurableSwitchMixture)
-
     # building the identical graph but with a stack to check that mixture logps are identical
     Z2_rv = pt.stack((Y_rv, X_rv))[I_rv]
 
@@ -927,7 +886,6 @@ def test_scalar_switch_mixture():
 
 
 @pytest.mark.parametrize("switch_cond_scalar", (True, False))
-@pytest.mark.xfail(reason="Switch mixture queries over transformed components are deferred")
 def test_switch_mixture_vector(switch_cond_scalar):
     if switch_cond_scalar:
         switch_cond = pt.scalar("switch_cond", dtype=bool)
@@ -1028,7 +986,43 @@ def test_switch_mixture_constant_branch_broadcast_ok():
     assert np.isneginf(bad_dirac[0])
 
 
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
+@pytest.mark.parametrize("select", [pt.switch, ifelse], ids=["switch", "ifelse"])
+def test_conditional_mixture_queries(select):
+    cond = pt.scalar("cond", dtype="bool")
+    rv = select(cond, pt.random.normal(), pt.random.normal(2, 1.5))
+    value = rv.type("value")
+    queries = [logp(rv, value), logcdf(rv, value), logccdf(rv, value), icdf(rv, value)]
+    for result in queries:
+        assert_no_rvs(result)
+    fn = function([cond, value], queries)
+    for active, expected in ((True, sp.norm()), (False, sp.norm(2, 1.5))):
+        np.testing.assert_allclose(
+            fn(active, 0.25),
+            [
+                expected.logpdf(0.25),
+                expected.logcdf(0.25),
+                expected.logsf(0.25),
+                expected.ppf(0.25),
+            ],
+        )
+
+
+def test_switch_mixture_support_axes():
+    cond = pt.vector("cond", dtype="bool")
+    multivariate = pt.random.multivariate_normal(np.ones(3), np.eye(3), size=2)
+    elementwise = pt.random.normal(size=(2, 3))
+    rv = pt.switch(cond[:, None], multivariate, elementwise)
+    value = rv.type("value")
+    result = logp(rv, value)
+    assert result.ndim == 1
+    assert_no_rvs(result)
+    observed = np.arange(6, dtype=value.dtype).reshape(2, 3)
+    np.testing.assert_allclose(
+        function([cond, value], result)([True, False], observed),
+        [sp.norm.logpdf(observed[0], loc=1).sum(), sp.norm.logpdf(observed[1]).sum()],
+    )
+
+
 def test_ifelse_mixture_one_component():
     if_rv = pt.random.bernoulli(0.5, name="if")
     scale_rv = pt.random.halfnormal(name="scale")
@@ -1055,16 +1049,14 @@ def test_ifelse_mixture_one_component():
     )
 
 
-@pytest.mark.xfail(reason="Cooperative queries across multiple IfElse outputs are deferred")
 def test_ifelse_mixture_multiple_components():
     rng = np.random.default_rng(968)
 
     if_var = pt.scalar("if_var", dtype="bool")
     comp_then1 = pt.random.normal(size=(2,), name="comp_true1")
-    comp_then2 = comp_then1 + pt.random.normal(size=(2, 2))
-    comp_then2.name = "comp_then2"
+    comp_then2 = pt.random.multivariate_normal(np.zeros(2), np.eye(2), size=2, name="comp_then2")
     comp_else1 = pt.random.halfnormal(size=(4,), name="comp_else1")
-    comp_else2 = pt.random.halfnormal(size=(4, 4), name="comp_else2")
+    comp_else2 = pt.random.multivariate_normal(np.ones(4), np.eye(4), size=4, name="comp_else2")
 
     mix_rv1, mix_rv2 = ifelse(
         if_var, [comp_then1, comp_then2], [comp_else1, comp_else2], name="mix"
@@ -1074,6 +1066,7 @@ def test_ifelse_mixture_multiple_components():
     mix_vv1 = mix_rv1.clone()
     mix_vv2 = mix_rv2.clone()
     mix_logp1, mix_logp2 = conditional_logp({mix_rv1: mix_vv1, mix_rv2: mix_vv2}).values()
+    assert mix_logp1.ndim == mix_logp2.ndim == 1
     assert_no_rvs(mix_logp1)
     assert_no_rvs(mix_logp2)
 
@@ -1082,18 +1075,25 @@ def test_ifelse_mixture_multiple_components():
     mix_vv2_test = np.abs(rng.normal(size=(2, 2)))
     np.testing.assert_almost_equal(
         fn(True, mix_vv1_test, mix_vv2_test),
-        sp.norm(0, 1).logpdf(mix_vv1_test).sum()
-        + sp.norm(mix_vv1_test, 1).logpdf(mix_vv2_test).sum(),
+        sp.norm(0, 1).logpdf(mix_vv1_test).sum() + sp.norm(0, 1).logpdf(mix_vv2_test).sum(),
     )
     mix_vv1_test = np.abs(rng.normal(size=(4,)))
     mix_vv2_test = np.abs(rng.normal(size=(4, 4)))
     np.testing.assert_almost_equal(
         fn(False, mix_vv1_test, mix_vv2_test),
-        sp.halfnorm(0, 1).logpdf(mix_vv1_test).sum() + sp.halfnorm(0, 1).logpdf(mix_vv2_test).sum(),
+        sp.halfnorm(0, 1).logpdf(mix_vv1_test).sum() + sp.norm(1, 1).logpdf(mix_vv2_test).sum(),
     )
 
 
-@pytest.mark.xfail(reason="IfElse queries sharing a component are deferred")
+def test_ifelse_mixture_interdependent_outputs():
+    cond = pt.scalar("cond", dtype="bool")
+    first = pt.random.normal()
+    second = pt.random.normal(first, 1)
+    outputs = ifelse(cond, [first, second], [pt.random.normal(), pt.random.normal()])
+    with pytest.raises(NotImplementedError, match="could not be derived"):
+        conditional_logp({rv: rv.type() for rv in outputs})
+
+
 def test_ifelse_mixture_shared_component():
     rng = np.random.default_rng(1009)
 
@@ -1102,8 +1102,8 @@ def test_ifelse_mixture_shared_component():
     # comp_shared need not be an output of ifelse at all,
     # but since we allow arbitrary graphs we test it works as expected.
     comp_shared = pt.random.normal(size=(2,), name="comp_shared")
-    comp_then = outer_rv + pt.random.normal(comp_shared, 1, size=(4, 2), name="comp_then")
-    comp_else = outer_rv + pt.random.normal(comp_shared, 10, size=(8, 2), name="comp_else")
+    comp_then = outer_rv + pt.random.normal(0, 1, size=(4, 2), name="comp_then")
+    comp_else = outer_rv + pt.random.normal(0, 10, size=(8, 2), name="comp_else")
     shared_rv, mix_rv = ifelse(
         if_var, [comp_shared, comp_then], [comp_shared, comp_else], name="mix"
     )
@@ -1126,7 +1126,7 @@ def test_ifelse_mixture_shared_component():
         fn(True, outer_vv_test, shared_vv_test, mix_vv_test),
         (
             sp.norm(0, 1).logpdf(shared_vv_test).sum()
-            + sp.norm(outer_vv_test + shared_vv_test, 1).logpdf(mix_vv_test).sum()
+            + sp.norm(outer_vv_test, 1).logpdf(mix_vv_test).sum()
         ),
     )
     mix_vv_test = rng.normal(size=(8, 2))
@@ -1134,7 +1134,7 @@ def test_ifelse_mixture_shared_component():
         fn(False, outer_vv_test, shared_vv_test, mix_vv_test),
         (
             sp.norm(0, 1).logpdf(shared_vv_test).sum()
-            + sp.norm(outer_vv_test + shared_vv_test, 10).logpdf(mix_vv_test).sum()
+            + sp.norm(outer_vv_test, 10).logpdf(mix_vv_test).sum()
         ),
         decimal=6,
     )

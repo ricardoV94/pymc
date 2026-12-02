@@ -21,9 +21,9 @@ import pymc as pm
 
 from pymc.logprob.basic import logp
 from pymc.logprob.utils import ParameterValueError
+from pymc.testing import assert_no_rvs
 
 
-@pytest.mark.xfail(reason="Piecewise queries over transformed inputs are deferred")
 def test_switch_non_overlapping_logp_matches_change_of_variables():
     scale = pt.scalar("scale")
     x = pm.Normal.dist(mu=0, sigma=1, size=(3,))
@@ -46,6 +46,25 @@ def test_switch_non_overlapping_logp_matches_change_of_variables():
 
     with pytest.raises(ParameterValueError, match="switch non-overlapping scale > 0"):
         logp_y_fn(v, 0.0)
+
+
+def test_switch_non_overlapping_dimshuffle():
+    offset = pt.scalar("offset")
+    x = pm.Normal.dist(size=(2, 3))
+    y = pt.switch(x.T >= 0, (x + offset).T, (x - offset).T)
+    value = y.type("value")
+    result = logp(y, value)
+    assert_no_rvs(result)
+    fn = function([offset, value], result)
+    observed = np.array([[-3.0, 2.5], [-2.5, 3.5], [0.0, 2.0]], dtype=value.dtype)
+    expected = np.where(
+        observed >= 2,
+        logp(x, pt.as_tensor((observed - 2).T)).eval().T,
+        np.where(observed < -2, logp(x, pt.as_tensor((observed + 2).T)).eval().T, -np.inf),
+    )
+    np.testing.assert_allclose(fn(2.0, observed), expected)
+    with pytest.raises(ParameterValueError, match="non-overlapping"):
+        fn(-2.0, observed)
 
 
 def test_switch_non_overlapping_does_not_rewrite_if_x_replicated_by_condition():

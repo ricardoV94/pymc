@@ -22,11 +22,13 @@ from pytensor.graph.basic import Apply
 from pytensor.graph.replace import graph_replace
 from pytensor.raise_op import CheckAndRaise
 from pytensor.scan import until
-from pytensor.tensor import TensorConstant, TensorVariable
+from pytensor.tensor import TensorVariable
 from pytensor.tensor.random.basic import NormalRV
 from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.random.type import RandomType
+from pytensor.tensor.type import discrete_dtypes
 
+from pymc.distributions.censored import _is_unbounded
 from pymc.distributions.continuous import TruncatedNormal, bounded_cont_transform
 from pymc.distributions.dist_math import check_parameters
 from pymc.distributions.distribution import (
@@ -43,7 +45,7 @@ from pymc.distributions.shape_utils import (
 )
 from pymc.distributions.transforms import _default_transform
 from pymc.exceptions import TruncationError
-from pymc.logprob.abstract import _logcdf, _logprob, get_measure_kind
+from pymc.logprob.abstract import MeasureKind, _logcdf, _logprob, get_measure_kind
 from pymc.logprob.basic import icdf, logccdf, logcdf, logp
 from pymc.math import logdiffexp
 from pymc.pytensorf import collect_default_updates
@@ -112,7 +114,7 @@ class TruncatedRV(SymbolicRandomVariable):
         # truncated_rv = icdf(rv, draw(uniform(cdf(lower), cdf(upper))))
         try:
             logcdf_lower_, logcdf_upper_ = TruncatedRV._create_logcdf_exprs(
-                rv_, rv_, lower_, upper_
+                rv_, rv_, None if _is_unbounded(lower, lower=True) else lower_, upper_
             )
             # We use the first RNG from the base RV, so we don't have to introduce a new one
             # This is not problematic because the RNG won't be used in the RV logcdf graph
@@ -211,22 +213,47 @@ class TruncatedRV(SymbolicRandomVariable):
         )(*graph_inputs)
 
     @staticmethod
+    def _lower_tail_value(
+        base_rv: TensorVariable, value: TensorVariable, lower: TensorVariable
+    ) -> tuple[TensorVariable, TensorVariable | None]:
+        """Return the lower-tail threshold and any mass to account for at that threshold."""
+        kind = get_measure_kind(base_rv)
+        if kind not in (MeasureKind.CONTINUOUS, MeasureKind.DISCRETE):
+            raise NotImplementedError(
+                f"Lower truncation of {base_rv.owner.op} requires a continuous or discrete measure kind"
+            )
+
+        if kind is MeasureKind.DISCRETE and base_rv.dtype in discrete_dtypes:
+            # Use the last integer strictly below the bound on integer support.
+            lower_value = pt.full_like(value, pt.ceil(lower) - 1, dtype=config.floatX)
+            return lower_value, None
+
+        lower_value = pt.full_like(value, lower, dtype=config.floatX)
+        if kind is MeasureKind.DISCRETE:
+            return lower_value, logp(base_rv, lower_value, warn_rvs=False)
+        return lower_value, None
+
+    @staticmethod
     def _create_logcdf_exprs(
         base_rv: TensorVariable,
         value: TensorVariable,
-        lower: TensorVariable,
+        lower: TensorVariable | None,
         upper: TensorVariable,
     ) -> tuple[TensorVariable, TensorVariable]:
         """Create lower and upper logcdf expressions for base_rv.
 
         Uses `value` as a template for broadcasting.
         """
-        # For left truncated discrete RVs, we need to include the whole lower bound.
-        lower_value = lower - 1 if base_rv.type.dtype.startswith("int") else lower
-        lower_value = pt.full_like(value, lower_value, dtype=config.floatX)
         upper_value = pt.full_like(value, upper, dtype=config.floatX)
+        if lower is None:
+            upper_logcdf = logcdf(base_rv, upper_value, warn_rvs=False)
+            return pt.full_like(upper_logcdf, -np.inf), upper_logcdf
+
+        lower_value, lower_mass = TruncatedRV._lower_tail_value(base_rv, value, lower)
         lower_logcdf = logcdf(base_rv, lower_value, warn_rvs=False)
         upper_logcdf = graph_replace(lower_logcdf, {lower_value: upper_value})
+        if lower_mass is not None:
+            lower_logcdf = logdiffexp(lower_logcdf, lower_mass)
         return lower_logcdf, upper_logcdf
 
     @staticmethod
@@ -241,10 +268,11 @@ class TruncatedRV(SymbolicRandomVariable):
         stable than computing log(1 - exp(logcdf)) for distributions that have
         a registered logccdf method.
         """
-        # For left truncated discrete RVs, we need to include the whole lower bound.
-        lower_value = lower - 1 if base_rv.type.dtype.startswith("int") else lower
-        lower_value = pt.full_like(value, lower_value, dtype=config.floatX)
-        return logccdf(base_rv, lower_value, warn_rvs=False)
+        lower_value, lower_mass = TruncatedRV._lower_tail_value(base_rv, value, lower)
+        result = logccdf(base_rv, lower_value, warn_rvs=False)
+        if lower_mass is not None:
+            result = pt.logaddexp(result, lower_mass)
+        return result
 
     def update(self, node: Apply):
         """Return the update mapping for the internal RNGs.
@@ -408,8 +436,7 @@ def truncated_support_point(op: TruncatedRV, truncated_rv, *inputs):
 
 @_default_transform.register(TruncatedRV)
 def truncated_default_transform(op, truncated_rv):
-    # Don't transform discrete truncated distributions
-    if truncated_rv.type.dtype.startswith("int"):
+    if op.measure_kind is not MeasureKind.CONTINUOUS:
         return None
     # Lower and Upper are the arguments -2 and -1
     return bounded_cont_transform(op, truncated_rv, bound_args_indices=(-2, -1))
@@ -422,15 +449,16 @@ def truncated_logprob(op, values, *inputs, **kwargs):
 
     base_rv_op = op.base_rv_op
     base_rv = base_rv_op.make_node(*rv_inputs).default_output()
+    is_lower_bounded = not _is_unbounded(lower, lower=True)
+    is_upper_bounded = not _is_unbounded(upper, lower=False)
     base_logp = logp(base_rv, value)
-    lower_logcdf, upper_logcdf = TruncatedRV._create_logcdf_exprs(base_rv, value, lower, upper)
+    lower_logcdf, upper_logcdf = TruncatedRV._create_logcdf_exprs(
+        base_rv, value, lower if is_lower_bounded else None, upper
+    )
     if base_rv_op.name:
         base_logp.name = f"{base_rv_op}_logprob"
         lower_logcdf.name = f"{base_rv_op}_lower_logcdf"
         upper_logcdf.name = f"{base_rv_op}_upper_logcdf"
-
-    is_lower_bounded = not (isinstance(lower, TensorConstant) and np.all(np.isneginf(lower.value)))
-    is_upper_bounded = not (isinstance(upper, TensorConstant) and np.all(np.isinf(upper.value)))
 
     lognorm = 0
     if is_lower_bounded and is_upper_bounded:
@@ -463,11 +491,12 @@ def truncated_logcdf(op: TruncatedRV, value, *inputs):
     *rv_inputs, lower, upper = inputs
 
     base_rv = op.base_rv_op.make_node(*rv_inputs).default_output()
+    is_lower_bounded = not _is_unbounded(lower, lower=True)
+    is_upper_bounded = not _is_unbounded(upper, lower=False)
     base_logcdf = logcdf(base_rv, value)
-    lower_logcdf, upper_logcdf = TruncatedRV._create_logcdf_exprs(base_rv, value, lower, upper)
-
-    is_lower_bounded = not (isinstance(lower, TensorConstant) and np.all(np.isneginf(lower.value)))
-    is_upper_bounded = not (isinstance(upper, TensorConstant) and np.all(np.isinf(upper.value)))
+    lower_logcdf, upper_logcdf = TruncatedRV._create_logcdf_exprs(
+        base_rv, value, lower if is_lower_bounded else None, upper
+    )
 
     lognorm = 0
     if is_lower_bounded and is_upper_bounded:

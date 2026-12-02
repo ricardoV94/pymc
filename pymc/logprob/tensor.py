@@ -40,12 +40,10 @@ from pytensor import tensor as pt
 from pytensor.assumptions.specify import SpecifyAssumptions
 from pytensor.compile.ops import DeepCopyOp
 from pytensor.graph.rewriting.basic import node_rewriter
-from pytensor.graph.traversal import ancestors
 from pytensor.scalar.basic import Cast
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.basic import Alloc, Join, MakeVector, ScalarFromTensor, Split
 from pytensor.tensor.elemwise import DimShuffle
-from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.random.rewriting import (
     local_dimshuffle_rv_lift,
 )
@@ -63,8 +61,6 @@ from pymc.logprob.abstract import (
     MeasurableElemwise,
     MeasurableOp,
     MeasureKind,
-    _logprob,
-    _logprob_helper,
     get_measure_kind,
     get_support_axes,
 )
@@ -78,7 +74,7 @@ from pymc.logprob.rewriting import (
 from pymc.logprob.utils import (
     check_potential_measurability,
     filter_measurable_variables,
-    get_related_valued_nodes,
+    has_shared_measurable_ancestors,
 )
 from pymc.pytensorf import get_symbolic_rv_shapes, resolve_shapes
 
@@ -141,14 +137,8 @@ def find_measurable_stacks(fgraph, node):
     if not components or len(filter_measurable_variables(components)) != len(components):
         return None
 
-    # Each component must contribute its own logp factor.
-    seen_measurable = set()
-    for component in components:
-        for var in ancestors([component]):
-            if isinstance(var, TensorVariable) and isinstance(var.owner_op, MeasurableOp):
-                if var in seen_measurable:
-                    return None
-                seen_measurable.add(var)
+    if has_shared_measurable_ancestors(components):
+        return None
 
     kinds = {get_measure_kind(var) for var in components}
     if len(kinds) == 1:
@@ -325,18 +315,36 @@ def invert_reshape(fgraph, node):
 class MeasurableDimShuffle(MeasurableOp, DimShuffle):
     """A placeholder used to specify a log-likelihood for a dimshuffle sub-graph."""
 
-    __props__ = (*DimShuffle.__props__, "input_supp_axes", "measure_kind")
+    __props__ = (
+        *DimShuffle.__props__,
+        "input_supp_axes",
+        "supp_axes",
+        "measure_kind",
+    )
 
-    def __init__(self, *, input_ndim, new_order, input_supp_axes, measure_kind):
+    def __init__(self, *, input_ndim, new_order, input_supp_axes, supp_axes, measure_kind):
         super().__init__(input_ndim=input_ndim, new_order=new_order)
         self.input_supp_axes = input_supp_axes
+        self.supp_axes = supp_axes
         self.measure_kind = measure_kind
-        self.supp_axes = tuple(
-            i for i, axis in enumerate(self.new_order) if axis in input_supp_axes
-        )
 
     def __str__(self):
         return f"Measurable{super().__str__()}"
+
+
+def make_measurable_dimshuffle(
+    op: DimShuffle, base_var: TensorVariable, input_supp_axes: tuple[int, ...]
+) -> TensorVariable:
+    new_order = op.new_order
+    measurable_var = MeasurableDimShuffle(
+        input_ndim=op.input_ndim,
+        new_order=new_order,
+        input_supp_axes=input_supp_axes,
+        supp_axes=tuple(i for i, axis in enumerate(new_order) if axis in input_supp_axes),
+        measure_kind=get_measure_kind(base_var),
+    )(base_var)
+    assert isinstance(measurable_var, TensorVariable)
+    return measurable_var
 
 
 @node_rewriter([AbstractLogprobQuery])
@@ -359,19 +367,6 @@ def measurable_dimshuffle_query(fgraph, node):
     return [child_query.dimshuffle(result_order)]
 
 
-def _elemwise_root(var: TensorVariable) -> TensorVariable | None:
-    """Walk through dimension-preserving measurable operations to the root variable."""
-    from pymc.distributions.distribution import SymbolicRandomVariable
-    from pymc.logprob.transforms import MeasurableTransform
-
-    if isinstance(var.owner.op, RandomVariable | SymbolicRandomVariable):
-        return var
-    elif isinstance(var.owner.op, MeasurableTransform):
-        return _elemwise_root(var.owner.inputs[var.owner.op.measurable_input_idx])
-    else:
-        return None
-
-
 @node_rewriter([DimShuffle])
 def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
     r"""Find `Dimshuffle`\s for which a `logprob` can be computed."""
@@ -383,96 +378,49 @@ def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
 
     [base_var] = node.inputs
     supp_axes = get_support_axes(base_var)
-    if supp_axes is None or any(
-        axis in supp_axes or base_var.type.shape[axis] != 1 for axis in node.op.drop
-    ):
+    if supp_axes is None or any(base_var.type.shape[axis] != 1 for axis in node.op.drop):
         return None
 
-    measurable_dimshuffle = MeasurableDimShuffle(
-        input_ndim=node.op.input_ndim,
-        new_order=node.op.new_order,
-        input_supp_axes=supp_axes,
-        measure_kind=get_measure_kind(base_var),
-    )(base_var)
-    assert isinstance(measurable_dimshuffle, TensorVariable)
-
-    return [measurable_dimshuffle]
+    return [make_measurable_dimshuffle(node.op, base_var, supp_axes)]
 
 
 class MeasurableBroadcast(MeasurableOp, Alloc):
     """A placeholder used to specify a log-likelihood for a broadcast sub-graph."""
 
+    __props__ = (*Alloc.__props__, "broadcast_axes", "supp_axes", "measure_kind")
 
-@_logprob.register(MeasurableBroadcast)
-def broadcast_logprob(op, values, rv, *shape, **kwargs):
-    """Log-probability expression for (statically-)broadcasted RV.
+    def __init__(self, *, broadcast_axes, supp_axes, measure_kind):
+        super().__init__()
+        self.broadcast_axes = broadcast_axes
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
-    The probability is the same as the base RV, if no broadcasting had happened.
-    The broadcast dimensions are degenerate copies of the base entries, so they are
-    consumed like support dimensions and disappear from the logp:
 
-    ``logp(broadcast_to(normal(size=(3, 1)), (2, 3, 4)), zeros((2, 3, 4))) == logp(normal(size=(3,)), zeros((3,)))``
+@node_rewriter([LogprobQuery])
+def measurable_broadcast_query(fgraph, node):
+    expr, value = node.inputs
+    op = expr.owner_op
+    if not isinstance(op, MeasurableBroadcast):
+        return None
 
-    And zero if the value couldn't have possibly originated via broadcasting:
+    rv, *shape = expr.owner.inputs
+    offset = expr.ndim - rv.ndim
+    indices = tuple(0 if axis in op.broadcast_axes else slice(None) for axis in range(expr.ndim))
+    # Keep the original singleton axes when passing values back to the base RV.
+    input_broadcast_axes = tuple(axis - offset for axis in op.broadcast_axes if axis >= offset)
+    rv_value = pt.expand_dims(value[indices], axis=input_broadcast_axes)
 
-    ``logp(broadcast_to(normal(size=(1,)), (3,)), [1, 2, 3]) == -np.inf``
-
-    The consistency check is elementwise over the base variable's batch dimensions,
-    so entries that were not broadcast from each other keep their own logp.
-    """
-    [value] = values
-
-    n_new_dims = len(shape) - rv.ndim
-    assert n_new_dims >= 0
-
-    # Enumerate broadcasted dims
-    expanded_dims = tuple(range(n_new_dims))
-    broadcast_dims = tuple(
-        i + n_new_dims
-        for i, (v_bcast, rv_bcast) in enumerate(
-            zip(value.broadcastable[n_new_dims:], rv.broadcastable)
-        )
-        if (not v_bcast) and rv_bcast
-    )
-
-    # "Unbroadcast" value via indexing.
-    # All entries in the broadcasted dimensions should be the same, so we simply select
-    # the first of each. Broadcast dims are re-inserted with expand_dims (rather than
-    # sliced with `0:1`) so they are statically known to be broadcastable.
-    indices = []
-    for i in range(value.ndim):
-        # Remove expanded and broadcasted (but not expanded) dims
-        if i in expanded_dims or i in broadcast_dims:
-            indices.append(0)
-        else:
-            indices.append(slice(None))
-
-    unbroadcast_value = value[tuple(indices)]
-    # The base variable still carries the broadcast dims (with length 1); they are
-    # re-inserted with expand_dims so they are statically known to be broadcastable
-    rv_value = unbroadcast_value
-    if broadcast_dims:
-        rv_value = pt.expand_dims(rv_value, tuple(d - n_new_dims for d in broadcast_dims))
-    logp = _logprob_helper(rv, rv_value)
-
-    # The broadcast dims are consumed like support dims and disappear from the logp
-    core_ndim = rv_value.ndim - logp.ndim
-    squeeze_axes = tuple(d - n_new_dims for d in broadcast_dims if (d - n_new_dims) < logp.ndim)
+    query = node.op
+    input_supp_axes = get_support_axes(rv)
+    logp = query.with_inferred_result_type(rv, rv_value, input_supp_axes)
+    result_axes = query.result_axes(rv.ndim, input_supp_axes)
+    squeeze_axes = tuple(i for i, axis in enumerate(result_axes) if axis in input_broadcast_axes)
     if squeeze_axes:
         logp = pt.squeeze(logp, axis=squeeze_axes)
 
-    # Check that dependent values were indeed identical, by comparing with a re-broadcasted value.
-    # The check is reduced only over the expanded/broadcast dimensions (and any support
-    # dimensions consumed by the base logp), so unrelated batch entries do not
-    # contaminate each other.
-    # Note: This could fail due to float-precision issues.
-    # If that proves to be a problem we should switch to `pt.allclose`
     valid_value = pt.broadcast_to(rv_value, shape)
-    core_dims = tuple(range(value.ndim - core_ndim, value.ndim))
-    reduced_dims = tuple(sorted({*expanded_dims, *broadcast_dims, *core_dims}))
-    check = pt.all(pt.eq(value, valid_value), axis=reduced_dims)
-
-    return pt.switch(check, logp, -np.inf)
+    check = pt.all(pt.eq(value, valid_value), axis=op.supp_axes)
+    return [pt.switch(check, logp, -np.inf)]
 
 
 @node_rewriter([Alloc])
@@ -481,25 +429,35 @@ def find_measurable_broadcast(fgraph, node):
     if isinstance(node.op, MeasurableOp):
         return None
 
-    base_rv, *shape = node.inputs
-
-    if not filter_measurable_variables([base_rv]):
+    rv, *shape = node.inputs
+    if not filter_measurable_variables([rv]) or check_potential_measurability(shape):
         return None
 
-    if check_potential_measurability(shape):
+    # Transforms of repeated draws would need a Jacobian per original entry.
+    [out] = node.outputs
+    if not any(isinstance(client.op, LogprobQuery) and i == 0 for client, i in fgraph.clients[out]):
         return None
 
-    # The broadcast dimensions are degenerate copies of the base variable's entries.
-    # Without meta information about the support axes, other rewrites would treat the
-    # copies as independent entries (e.g., counting the jacobian of a transform once
-    # per copy), so the broadcast is only claimed when directly valued, where no other
-    # rewrite needs to reason about the returned logp.
-    # TODO: When we include the support axis as meta information in each intermediate
-    #  MeasurableVariable, we can lift this restriction (see https://github.com/pymc-devs/pymc/issues/6360)
-    if not any(get_related_valued_nodes(fgraph, node)):
+    input_supp_axes = get_support_axes(rv)
+    if input_supp_axes is None:
         return None
 
-    return [MeasurableBroadcast()(base_rv, *shape)]
+    offset = out.ndim - rv.ndim
+    broadcast_axes = (
+        *range(offset),
+        *(
+            axis
+            for axis, (input_length, output_length) in enumerate(
+                zip(rv.type.shape, out.type.shape[offset:], strict=True), start=offset
+            )
+            if input_length == 1 and output_length != 1
+        ),
+    )
+    supp_axes = tuple(sorted(set(broadcast_axes) | {offset + axis for axis in input_supp_axes}))
+    op = MeasurableBroadcast(
+        broadcast_axes=broadcast_axes, supp_axes=supp_axes, measure_kind=get_measure_kind(rv)
+    )
+    return [op(rv, *shape)]
 
 
 class MeasurableCast(MeasurableElemwise):
@@ -652,11 +610,28 @@ def measurable_identity_query(fgraph, node):
 
 
 class MeasurableJoinDims(MeasurableOp, JoinDims):
-    """A placeholder used to specify a log-likelihood for a join_dims sub-graph."""
+    """Join dimensions, absorbing any merged batch axes into the support if needed."""
+
+    __props__ = (*JoinDims.__props__, "input_supp_axes", "supp_axes", "measure_kind")
+
+    def __init__(self, start_axis, n_axes, *, input_supp_axes, supp_axes, measure_kind):
+        super().__init__(start_axis, n_axes)
+        self.input_supp_axes = input_supp_axes
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
 
 class MeasurableSplitDims(MeasurableOp, SplitDims):
-    """A placeholder used to specify a log-likelihood for a split_dims sub-graph."""
+    """Split a dimension into axes of the same kind as the original axis."""
+
+    __props__ = (*SplitDims.__props__, "n_axes", "input_supp_axes", "supp_axes", "measure_kind")
+
+    def __init__(self, axis, n_axes, *, input_supp_axes, supp_axes, measure_kind):
+        super().__init__(axis)
+        self.n_axes = n_axes
+        self.input_supp_axes = input_supp_axes
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
 
 @node_rewriter([JoinDims, SplitDims])
@@ -673,67 +648,93 @@ def find_measurable_join_split_dims(fgraph, node) -> list[TensorVariable] | None
     if check_potential_measurability(other_inputs):
         return None
 
-    if isinstance(node.op, JoinDims):
-        # A join that straddles the batch/support boundary merges batch and support
-        # axes into a single one, breaking the assumption that support axes are the
-        # rightmost positions, which other rewrites rely on. Such joins are only valid
-        # when directly valued. Joins contained in the batch axes (or in the support
-        # axes, which simply become fewer rightmost axes) preserve the assumption and
-        # need no restriction; splitting never straddles, since it only inflates a
-        # single axis.
-        # TODO: When we include the support axis as meta information in each intermediate
-        #  MeasurableVariable, the root walk becomes unnecessary (see https://github.com/pymc-devs/pymc/issues/6360)
-        start_axis, n_axes = node.op.start_axis, node.op.n_axes
-        root = _elemwise_root(base_var)
-        if root is None:
-            straddles = True
-        else:
-            batch_ndim = base_var.type.ndim - root.owner.op.ndim_supp
-            straddles = start_axis < batch_ndim < start_axis + n_axes
-        if straddles and not any(get_related_valued_nodes(fgraph, node)):
-            return None
-        measurable_op: MeasurableOp = MeasurableJoinDims(start_axis, n_axes)
+    input_supp_axes = get_support_axes(base_var)
+    if input_supp_axes is None:
+        return None
+    measure_kind = get_measure_kind(base_var)
+    op = node.op
+    if isinstance(op, JoinDims):
+        start_axis, n_axes = op.start_axis, op.n_axes
+        joined_supp = (
+            (start_axis,) if any(axis in op.axis_range for axis in input_supp_axes) else ()
+        )
+        supp_axes = (
+            *(axis for axis in input_supp_axes if axis < start_axis),
+            *joined_supp,
+            *(axis - n_axes + 1 for axis in input_supp_axes if axis >= start_axis + n_axes),
+        )
+        measurable_op = MeasurableJoinDims(
+            start_axis,
+            n_axes,
+            input_supp_axes=input_supp_axes,
+            supp_axes=supp_axes,
+            measure_kind=measure_kind,
+        )
     else:
-        measurable_op = MeasurableSplitDims(node.op.axis)
+        axis = op.axis
+        n_axes = node.outputs[0].ndim - base_var.ndim + 1
+        split_supp = range(axis, axis + n_axes) if axis in input_supp_axes else ()
+        supp_axes = (
+            *(i for i in input_supp_axes if i < axis),
+            *split_supp,
+            *(i + n_axes - 1 for i in input_supp_axes if i > axis),
+        )
+        measurable_op = MeasurableSplitDims(
+            axis,
+            n_axes,
+            input_supp_axes=input_supp_axes,
+            supp_axes=supp_axes,
+            measure_kind=measure_kind,
+        )
 
-    return [measurable_op(base_var, *other_inputs)]  # type: ignore[operator]
+    return [measurable_op(base_var, *other_inputs)]
 
 
-@_logprob.register(MeasurableJoinDims)
-def logprob_join_dims(op, values, base_var, **kwargs):
-    """Compute the log-likelihood graph for a `MeasurableJoinDims`."""
-    (value,) = values
+@node_rewriter([AbstractLogprobQuery])
+def measurable_join_dims_query(fgraph, node):
+    expr, value = node.inputs
+    op = expr.owner_op
+    if not isinstance(op, MeasurableJoinDims):
+        return None
 
+    query = node.op
+    straddles_support = op.start_axis in op.supp_axes and any(
+        axis not in op.input_supp_axes for axis in op.axis_range
+    )
+    if straddles_support and isinstance(query, LogCCDFQuery | ICDFQuery):
+        return None
+
+    [base_var] = expr.owner.inputs
     [base_shape] = get_symbolic_rv_shapes([base_var])
     unjoined_shape = [base_shape[i] for i in op.axis_range]
     unjoined_value = split_dims(value, shape=unjoined_shape, axis=op.start_axis)
+    result = query.with_inferred_result_type(base_var, unjoined_value, op.input_supp_axes)
 
-    raw_logp = _logprob_helper(base_var, unjoined_value)
+    result_axes = query.result_axes(base_var.ndim, op.input_supp_axes)
+    joined_axes = tuple(i for i, axis in enumerate(result_axes) if axis in op.axis_range)
+    output_axes = query.result_axes(expr.ndim, op.supp_axes)
+    if op.start_axis in output_axes:
+        return [join_dims(result, output_axes.index(op.start_axis), len(joined_axes))]
+    if joined_axes:
+        result = result.sum(axis=joined_axes)
+    return [result]
 
-    # Re-join the value dimensions, ignoring any support dimensions consumed by the
-    # logprob function (assumed to be the rightmost positions). A join lying entirely
-    # within consumed support dimensions leaves nothing to re-join, but a length-zero
-    # join (expand_dims) of remaining dimensions is still re-applied.
-    if op.start_axis > raw_logp.ndim or (op.n_axes > 0 and op.start_axis >= raw_logp.ndim):
-        return raw_logp
-    return join_dims(raw_logp, op.start_axis, min(op.n_axes, raw_logp.ndim - op.start_axis))
 
+@node_rewriter([AbstractLogprobQuery])
+def measurable_split_dims_query(fgraph, node):
+    expr, value = node.inputs
+    op = expr.owner_op
+    if not isinstance(op, MeasurableSplitDims):
+        return None
 
-@_logprob.register(MeasurableSplitDims)
-def logprob_split_dims(op, values, base_var, shape, **kwargs):
-    """Compute the log-likelihood graph for a `MeasurableSplitDims`."""
-    (value,) = values
-
-    n_axes = value.type.ndim - base_var.type.ndim + 1
-    joined_value = join_dims(value, start_axis=op.axis, n_axes=n_axes)
-
-    raw_logp = _logprob_helper(base_var, joined_value)
-
-    # Re-split the value dimensions, unless the split dimension was a support dimension
-    # consumed by the logprob function (assumed to be the rightmost positions)
-    if op.axis >= raw_logp.ndim:
-        return raw_logp
-    return split_dims(raw_logp, shape=shape, axis=op.axis)
+    base_var, shape = expr.owner.inputs
+    joined_value = join_dims(value, start_axis=op.axis, n_axes=op.n_axes)
+    query = node.op
+    result = query.with_inferred_result_type(base_var, joined_value, op.input_supp_axes)
+    result_axes = query.result_axes(base_var.ndim, op.input_supp_axes)
+    if op.axis in result_axes:
+        result = split_dims(result, shape=shape, axis=result_axes.index(op.axis))
+    return [result]
 
 
 measurable_ir_rewrites_db.register(
@@ -754,6 +755,12 @@ logprob_query_rewrites_db.register(
 
 measurable_ir_rewrites_db.register(
     "find_measurable_join_split_dims", find_measurable_join_split_dims, "basic", "tensor"
+)
+logprob_query_rewrites_db.register(
+    "measurable_join_dims_query", measurable_join_dims_query, "basic", "tensor"
+)
+logprob_query_rewrites_db.register(
+    "measurable_split_dims_query", measurable_split_dims_query, "basic", "tensor"
 )
 
 
@@ -795,6 +802,9 @@ measurable_ir_rewrites_db.register(
     find_measurable_broadcast,
     "basic",
     "tensor",
+)
+logprob_query_rewrites_db.register(
+    "measurable_broadcast_query", measurable_broadcast_query, "basic", "tensor"
 )
 
 inversion_rewrites_db.register("invert_join", invert_join, "basic", "tensor")

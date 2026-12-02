@@ -22,7 +22,6 @@ from pymc.logprob.basic import logp
 
 @pytest.mark.parametrize("univariate", [True, False])
 @pytest.mark.parametrize("batch_shape", [(), (3,)])
-@pytest.mark.xfail(reason="The prototype does not infer the query result rank")
 def test_matrix_vector_transform(univariate, batch_shape):
     rng = np.random.default_rng(755)
 
@@ -52,7 +51,6 @@ def test_matrix_vector_transform(univariate, batch_shape):
     )
 
 
-@pytest.mark.xfail(reason="The prototype does not infer the query result rank")
 def test_matrix_matrix_transform():
     rng = np.random.default_rng(46)
 

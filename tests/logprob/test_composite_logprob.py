@@ -47,7 +47,6 @@ from pymc.logprob.rewriting import rewrite_logprob_queries
 from pymc.testing import assert_no_rvs
 
 
-@pytest.mark.xfail(reason="Queries for the discrete mixture index are deferred")
 def test_scalar_clipped_mixture():
     x = pt.clip(pt.random.normal(loc=1), 0.5, 1.5)
     x.name = "x"
@@ -74,7 +73,6 @@ def test_scalar_clipped_mixture():
     assert np.isclose(logp_fn(1, 0.4), st.beta.logpdf(0.4, 1, 2) + np.log(0.4))
 
 
-@pytest.mark.xfail(reason="Queries for discrete mixture indices are deferred")
 def test_nested_scalar_mixtures():
     x = pt.random.normal(loc=-50, name="x")
     y = pt.random.normal(loc=50, name="y")

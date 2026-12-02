@@ -14,9 +14,12 @@
 import re
 
 import numpy as np
+import pytensor
+import pytensor.tensor as pt
 import pytest
 import scipy
 
+from pytensor.compile.builders import OpFromGraph
 from pytensor.xtensor import as_xtensor
 from xarray import DataArray
 
@@ -25,6 +28,8 @@ import pymc as pm
 from pymc import dims as pmx
 from pymc import icdf, logccdf, logcdf, logp
 from pymc.dims import Normal
+from pymc.logprob.abstract import MeasurableOp, MeasureKind, _logprob
+from pymc.logprob.basic import conditional_logp
 
 pytestmark = pytest.mark.filterwarnings(
     "error",
@@ -284,3 +289,57 @@ def test_density_helpers(rv_unique_dims, value_unique_dims, value_aligned):
         x_icdf.eval({x_value: DataArray(icdf_test_value, dims=x_value.dims)}),
         scipy.stats.norm.ppf(icdf_aligned_test_value, mean, sigma),
     )
+
+
+def test_joint_logp_over_mixed_xtensor_and_tensor_values():
+    class PairOp(MeasurableOp, OpFromGraph):
+        output_supp_axes = ((0,), ())
+        measure_kind = MeasureKind.CONTINUOUS
+
+    @_logprob.register(PairOp)
+    def pair_logp(op, values, *inputs, **kwargs):
+        first_value, second_value = values
+        return first_value.sum(axis=0) + second_value, pt.zeros_like(second_value)
+
+    mu = pt.vector("mu", shape=(3,))
+    pair = PairOp(inputs=[mu], outputs=[pt.broadcast_to(mu, (5, 3)), mu * 2])
+    first, second = pair(mu)
+    first = as_xtensor(first, dims=("obs", "trial"))
+    second = second + 1
+    first_value, second_value = first.T.type(), second.type()
+    terms = conditional_logp({second: second_value, first: first_value})
+    first_logp, second_logp = terms[first_value], terms[second_value]
+
+    assert first_logp.dims == ("trial",)
+    fn = pytensor.function([first_value, second_value], [first_logp.values, second_logp])
+    first_sample = np.arange(15, dtype=first_value.dtype).reshape(3, 5)
+    second_sample = np.arange(3, dtype=second_value.dtype)
+    actual_first, actual_second = fn(DataArray(first_sample, dims=first_value.dims), second_sample)
+    np.testing.assert_allclose(actual_first, first_sample.sum(axis=-1) + second_sample - 1)
+    np.testing.assert_allclose(actual_second, np.zeros(3))
+
+
+def test_joint_logp_from_xtensor_producer():
+    class PairOp(MeasurableOp, OpFromGraph):
+        supp_axes = ()
+        measure_kind = MeasureKind.CONTINUOUS
+
+    @_logprob.register(PairOp)
+    def pair_logp(op, values, *inputs, **kwargs):
+        first_value, second_value = values
+        return first_value + second_value, second_value * 0
+
+    mu = as_xtensor(pt.vector("mu", shape=(3,)), dims=("trial",))
+    first, second = PairOp(inputs=[mu], outputs=[mu + 1, mu * 2])(mu)
+    first = first.values + 1
+    first_value, second_value = first.type(), second.type()
+    terms = conditional_logp({first: first_value, second: second_value})
+
+    fn = pytensor.function(
+        [first_value, second_value], [terms[first_value], terms[second_value].values]
+    )
+    first_sample = np.arange(3, dtype=first_value.dtype)
+    second_sample = np.arange(3, dtype=second_value.dtype) * 2
+    actual_first, actual_second = fn(first_sample, DataArray(second_sample, dims=("trial",)))
+    np.testing.assert_allclose(actual_first, first_sample - 1 + second_sample)
+    np.testing.assert_allclose(actual_second, np.zeros(3))

@@ -43,7 +43,6 @@ from pytensor.graph.basic import Apply, Variable
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.op import Op
 from pytensor.graph.rewriting.basic import EquilibriumGraphRewriter, node_rewriter
-from pytensor.graph.traversal import ancestors
 from pytensor.scalar import Switch
 from pytensor.scalar import switch as scalar_switch
 from pytensor.tensor.basic import Join, MakeVector, switch
@@ -64,23 +63,24 @@ from pytensor.tensor.type import TensorType
 from pytensor.tensor.variable import TensorVariable
 
 from pymc.logprob.abstract import (
+    AbstractLogprobQuery,
+    LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
-    _logprob,
-    _logprob_helper,
-    valued_rv,
+    MeasureKind,
+    get_measure_kind,
+    get_support_axes,
 )
 from pymc.logprob.rewriting import (
-    early_measurable_ir_rewrites_db,
     local_lift_DiracDelta,
+    logprob_query_rewrites_db,
     measurable_ir_rewrites_db,
     subtensor_ops,
 )
 from pymc.logprob.utils import (
     check_potential_measurability,
-    dirac_delta,
     filter_measurable_variables,
-    get_related_valued_nodes,
+    has_shared_measurable_ancestors,
 )
 
 
@@ -211,19 +211,27 @@ def rv_pull_down(x: TensorVariable) -> TensorVariable:
 class MixtureRV(MeasurableOp, Op):
     """A placeholder used to specify a log-likelihood for a mixture sub-graph."""
 
-    __props__ = ("join_axis", "indices_end_idx", "out_dtype", "out_broadcastable", "idx_list")
+    __props__ = (
+        "join_axis",
+        "indices_end_idx",
+        "out_type",
+        "idx_list",
+        "supp_axes",
+        "measure_kind",
+    )
 
-    def __init__(self, join_axis, indices_end_idx, out_dtype, out_broadcastable, idx_list):
+    def __init__(self, join_axis, indices_end_idx, out_type, idx_list, *, supp_axes, measure_kind):
         super().__init__()
         # `None` when the components were stacked via `MakeVector`
         self.join_axis = join_axis
         self.indices_end_idx = indices_end_idx
-        self.out_dtype = out_dtype
-        self.out_broadcastable = out_broadcastable
+        self.out_type = out_type
         self.idx_list = tuple(idx_list)
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
     def make_node(self, *inputs):
-        return Apply(self, list(inputs), [TensorType(self.out_dtype, self.out_broadcastable)()])
+        return Apply(self, list(inputs), [self.out_type()])
 
     def perform(self, node, inputs, outputs):
         raise NotImplementedError("This is a stand-in Op.")  # pragma: no cover
@@ -283,31 +291,58 @@ def find_measurable_index_mixture(fgraph, node):
     if mixture_rvs is None:
         return None
 
-    if set(filter_measurable_variables(mixture_rvs)) != set(mixture_rvs):
+    if len(filter_measurable_variables(mixture_rvs)) != len(mixture_rvs):
         return None
+
+    branch_axes = tuple(map(get_support_axes, mixture_rvs))
+    if None in branch_axes:
+        return None
+    component_supp_axes = set().union(*branch_axes)
+    if join_axis is not None:
+        join_axis %= mixture_rvs[0].ndim
+        if any(rv.type.shape[join_axis] != 1 for rv in mixture_rvs):
+            return None
+    axis = 0 if join_axis is None else join_axis
+    if axis >= len(idx_list) or not isinstance(idx_list[axis], int):
+        return None
+    if axis in component_supp_axes:
+        return None
+    if component_supp_axes and (len(mixing_indices) != 1 or mixing_indices[0].ndim != 0):
+        return None
+    supp_axes = tuple(sorted(a - (a > axis) for a in component_supp_axes))
+    kinds = {get_measure_kind(rv) for rv in mixture_rvs}
+    if len(kinds) == 1:
+        (measure_kind,) = kinds
+    else:
+        measure_kind = None if None in kinds else MeasureKind.MIXED
 
     # Replace this sub-graph with a `MixtureRV`
     mix_op = MixtureRV(
         join_axis,
         len(mixing_indices),
-        old_mixture_rv.dtype,
-        old_mixture_rv.broadcastable,
+        old_mixture_rv.type,
         idx_list=idx_list,
+        supp_axes=supp_axes,
+        measure_kind=measure_kind,
     )
     new_mixture_rv = mix_op(*mixing_indices, *mixture_rvs)
 
     return [new_mixture_rv]
 
 
-@_logprob.register(MixtureRV)
-def logprob_MixtureRV(op, values, *inputs: TensorVariable | slice | None, name=None, **kwargs):
-    (value,) = values
+@node_rewriter([LogprobQuery])
+def measurable_index_mixture_query(fgraph, node):
+    expr, value = node.inputs
+    op = expr.owner_op
+    if not isinstance(op, MixtureRV):
+        return None
 
+    inputs = expr.owner.inputs
     join_axis = op.join_axis
     flat_indices = inputs[: op.indices_end_idx]
-    comp_rvs = cast(TensorVariable, inputs[op.indices_end_idx :])
+    comp_rvs = inputs[op.indices_end_idx :]
 
-    assert len(flat_indices) > 0
+    query = LogprobQuery(node.op.infer_result_type(expr, value, op.supp_axes))
 
     # Use flat_indices (tensor variables only) for the scalar vs advanced check.
     # Slices in idx_list don't indicate advanced indexing.
@@ -329,7 +364,7 @@ def logprob_MixtureRV(op, values, *inputs: TensorVariable | slice | None, name=N
         full_indices = unflatten_index_variables(list(flat_indices), op.idx_list)
         bcast_indices = expand_indices(full_indices, original_shape)
 
-        logp_val = pt.empty(bcast_indices[0].shape)
+        logp_val = pt.empty(bcast_indices[0].shape, dtype=query.result_type.dtype)
 
         for m, rv in enumerate(comp_rvs):
             idx_m_on_axis = pt.nonzero(pt.eq(bcast_indices[join_axis_val], m))
@@ -337,48 +372,66 @@ def logprob_MixtureRV(op, values, *inputs: TensorVariable | slice | None, name=N
                 v[idx_m_on_axis] for i, v in enumerate(bcast_indices) if i != join_axis_val
             )
             # Drop superfluous join dimension
-            rv = rv[0]
+            rv = rv[(slice(None),) * join_axis_val + (0,)]
             # TODO: Do we really need to do this now?
             # Could we construct this form earlier and
             # do the lifting for everything at once, instead of
             # this intentional one-off?
             rv_m = rv_pull_down(rv[m_indices] if m_indices else rv)
             val_m = value[idx_m_on_axis]
-            logp_m = _logprob_helper(rv_m, val_m)
+            # Masked indexing gives one batch entry per selected observation.
+            logp_m = LogprobQuery(TensorType(query.result_type.dtype, shape=val_m.type.shape))(
+                rv_m, val_m
+            )
             logp_val = pt.set_subtensor(logp_val[idx_m_on_axis], logp_m)
 
     else:
-        # FIXME: This logprob implementation does not support mixing across distinct components,
-        # but we sometimes use it, because MixtureRV does not keep information about at which
-        # dimension scalar indexing actually starts
-
         # If the stacking operation expands the component RVs, we have
         # to expand the value and later squeeze the logprob for everything
         # to work correctly
-        join_axis_val = join_axis
-
-        if join_axis_val is not None:
-            value = pt.expand_dims(value, axis=join_axis_val)
+        component_supp_axes = op.supp_axes
+        squeeze_axis = None
+        if join_axis is not None:
+            value = pt.expand_dims(value, axis=join_axis)
+            component_supp_axes = tuple(axis + (axis >= join_axis) for axis in op.supp_axes)
+            squeeze_axis = query.result_axes(value.ndim, component_supp_axes).index(join_axis)
 
         logp_val = 0.0
         for i, comp_rv in enumerate(comp_rvs):
-            comp_logp = _logprob_helper(comp_rv, value)
-            if join_axis_val is not None:
-                comp_logp = pt.squeeze(comp_logp, axis=join_axis_val)
+            comp_logp = _mixture_branch_query(query, comp_rv, value, component_supp_axes)
+            if squeeze_axis is not None:
+                comp_logp = pt.squeeze(comp_logp, axis=squeeze_axis)
             logp_val += ifelse(
                 pt.eq(flat_indices[0], i),
                 comp_logp,
                 pt.zeros_like(comp_logp),
             )
 
-    return logp_val
+    return [logp_val]
+
+
+def _mixture_branch_query(query, branch, value, output_supp_axes):
+    supp_axes = get_support_axes(branch)
+    result = query.with_inferred_result_type(branch, value, supp_axes)
+
+    extra_axes = tuple(
+        i
+        for i, axis in enumerate(query.result_axes(branch.ndim, supp_axes))
+        if axis in output_supp_axes
+    )
+    if extra_axes:
+        result = result.sum(axis=extra_axes)
+    return result
 
 
 class MeasurableSwitchMixture(MeasurableElemwise):
     valid_scalar_types = (Switch,)
+    __props__ = (*MeasurableElemwise.__props__, "supp_axes", "measure_kind")
 
-
-measurable_switch_mixture = MeasurableSwitchMixture(scalar_switch)
+    def __init__(self, *, supp_axes, measure_kind):
+        super().__init__(scalar_switch)
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
 
 @node_rewriter([switch])
@@ -386,187 +439,116 @@ def find_measurable_switch_mixture(fgraph, node):
     if isinstance(node.op, MeasurableOp):
         return None
 
-    switch_cond, *components = node.inputs
-
-    # Require at least one measurable component, otherwise there's no logprob to compute
-    measurable_components = filter_measurable_variables(components)
-    if not measurable_components:
+    cond, *branches = node.inputs
+    if len(filter_measurable_variables(branches)) != 2 or check_potential_measurability([cond]):
         return None
 
-    measurable_set = set(measurable_components)
-
-    new_components: list[TensorVariable] = []
-    for comp in components:
-        if comp in measurable_set:
-            new_components.append(comp)
-            continue
-
-        # Deterministic branches must not depend on measurable variables
-        if check_potential_measurability([comp]):
-            return None
-
-        # Treat deterministic branches as point-masses; broadcasting happens during logp evaluation
-        new_components.append(dirac_delta(comp))
-
-    # We don't support broadcasting of components, as that yields dependent (identical) values.
-    # The current logp implementation assumes all component values are independent.
-    # Broadcasting of the switch condition is fine
-    out_bcast = node.outputs[0].type.broadcastable
-    if any(
-        comp.type.broadcastable != out_bcast for comp in new_components if comp in measurable_set
-    ):
+    # Elemwise has already padded the input ranks to the output rank.
+    output_broadcastable = node.outputs[0].type.broadcastable
+    if any(branch.type.broadcastable != output_broadcastable for branch in branches):
         return None
 
-    # Check that `switch_cond` is not potentially measurable
-    if check_potential_measurability([switch_cond]):
+    true_axes, false_axes = map(get_support_axes, branches)
+    if true_axes is None or false_axes is None:
         return None
-
-    return [measurable_switch_mixture(switch_cond, *new_components)]
-
-
-@_logprob.register(MeasurableSwitchMixture)
-def logprob_switch_mixture(op, values, switch_cond, component_true, component_false, **kwargs):
-    [value] = values
-
-    return switch(
-        switch_cond,
-        _logprob_helper(component_true, value),
-        _logprob_helper(component_false, value),
-    )
-
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_index_mixture",
-    find_measurable_index_mixture,
-    "basic",
-    "mixture",
-)
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_switch_mixture",
-    find_measurable_switch_mixture,
-    "basic",
-    "mixture",
-)
+    supp_axes = tuple(sorted(set(true_axes) | set(false_axes)))
+    if any(cond.type.shape[axis] != 1 for axis in supp_axes):
+        return None
+    true_kind, false_kind = map(get_measure_kind, branches)
+    measure_kind = true_kind if true_kind == false_kind else MeasureKind.MIXED
+    op = MeasurableSwitchMixture(supp_axes=supp_axes, measure_kind=measure_kind)
+    return [op(cond, *branches)]
 
 
 class MeasurableIfElse(MeasurableOp, IfElse):
-    """Measurable subclass of IfElse operator."""
+    """IfElse with separate measure metadata for each output."""
 
+    __props__ = (*IfElse.__props__, "output_supp_axes", "output_measure_kinds")
 
-@node_rewriter([IfElse])
-def split_valued_ifelse(fgraph, node):
-    """Split valued variables in multi-output ifelse into their own ifelse."""
-    op = node.op
-
-    if op.n_outs == 1:
-        # Single outputs IfElse
-        return None
-
-    valued_output_nodes = get_related_valued_nodes(fgraph, node)
-    if not valued_output_nodes:
-        return None
-
-    cond, *all_outputs = node.inputs
-    then_outputs = all_outputs[: op.n_outs]
-    else_outputs = all_outputs[op.n_outs :]
-
-    # Split first topological valued output
-    then_else_valued_outputs = []
-    for valued_output_node in valued_output_nodes:
-        rv, value = valued_output_node.inputs
-        [valued_out] = valued_output_node.outputs
-        rv_idx = node.outputs.index(rv)
-        then_else_valued_outputs.append(
-            (
-                then_outputs[rv_idx],
-                else_outputs[rv_idx],
-                value,
-                valued_out,
-            )
-        )
-
-    toposort = fgraph.toposort()
-    then_else_valued_outputs = sorted(
-        then_else_valued_outputs,
-        key=lambda x: max(toposort.index(x[0].owner), toposort.index(x[1].owner)),
-    )
-
-    (first_then, first_else, first_value_var, first_valued_out), *remaining_vars = (
-        then_else_valued_outputs
-    )
-    first_ifelse = ifelse(cond, first_then, first_else)
-    first_valued_ifelse = valued_rv(first_ifelse, first_value_var)
-    replacements = {first_valued_out: first_valued_ifelse}
-
-    if remaining_vars:
-        first_ifelse_ancestors = {a for a in ancestors((first_then, first_else)) if a.owner}
-        remaining_thens = [then_out for (then_out, _, _, _) in remaining_vars]
-        remaininng_elses = [else_out for (_, else_out, _, _) in remaining_vars]
-        if set(remaining_thens + remaininng_elses) & first_ifelse_ancestors:
-            # IfElse graph cannot be split, because some remaining variables are inputs to first ifelse
-            return None
-
-        remaining_ifelses = ifelse(cond, remaining_thens, remaininng_elses)
-        # Replace potential dependencies on first_then, first_else in remaining ifelse by first_valued_ifelse
-        dummy_first_valued_ifelse = first_valued_ifelse.type()
-        temp_fgraph = FunctionGraph(
-            outputs=[*remaining_ifelses, dummy_first_valued_ifelse], clone=False
-        )
-        temp_fgraph.replace(first_then, dummy_first_valued_ifelse)
-        temp_fgraph.replace(first_else, dummy_first_valued_ifelse)
-        temp_fgraph.replace(dummy_first_valued_ifelse, first_valued_ifelse, import_missing=True)
-        for remaining_ifelse, (_, _, remaining_value_var, remaining_valued_out) in zip(
-            remaining_ifelses, remaining_vars
-        ):
-            remaining_valued_ifelse = valued_rv(remaining_ifelse, remaining_value_var)
-            replacements[remaining_valued_out] = remaining_valued_ifelse
-
-    return replacements
+    def __init__(self, output_supp_axes, output_measure_kinds, **kwargs):
+        super().__init__(n_outs=len(output_supp_axes), **kwargs)
+        self.output_supp_axes = output_supp_axes
+        self.output_measure_kinds = output_measure_kinds
 
 
 @node_rewriter([IfElse])
 def find_measurable_ifelse_mixture(fgraph, node):
-    """Find `IfElse` nodes that can be replaced by `MeasurableIfElse`."""
-    op = node.op
-
-    if isinstance(op, MeasurableOp):
+    if isinstance(node.op, MeasurableOp):
         return None
 
-    if op.n_outs > 1:
-        # The rewrite split_measurable_ifelse should take care of this
+    cond, *branches = node.inputs
+    if check_potential_measurability([cond]) or not all(
+        isinstance(branch, TensorVariable) for branch in branches
+    ):
+        return None
+    if len(filter_measurable_variables(branches)) != len(branches):
         return None
 
-    if_var, then_rv, else_rv = node.inputs
-
-    if check_potential_measurability([if_var]):
+    n_outs = node.op.n_outs
+    if has_shared_measurable_ancestors(branches[:n_outs]) or has_shared_measurable_ancestors(
+        branches[n_outs:]
+    ):
         return None
 
-    if len(filter_measurable_variables([then_rv, else_rv])) != 2:
+    branch_axes = tuple(map(get_support_axes, branches))
+    if None in branch_axes:
+        return None
+    output_supp_axes = tuple(
+        tuple(sorted(set(true) | set(false)))
+        for true, false in zip(branch_axes[:n_outs], branch_axes[n_outs:], strict=True)
+    )
+    branch_kinds = tuple(map(get_measure_kind, branches))
+    output_measure_kinds = tuple(
+        true if true == false else MeasureKind.MIXED
+        for true, false in zip(branch_kinds[:n_outs], branch_kinds[n_outs:], strict=True)
+    )
+    op = MeasurableIfElse(output_supp_axes, output_measure_kinds, name=node.op.name)
+    return op(cond, *branches, return_list=True)
+
+
+@node_rewriter([AbstractLogprobQuery])
+def measurable_conditional_mixture_query(fgraph, node):
+    expr, value = node.inputs
+    op = expr.owner_op
+    if not isinstance(op, MeasurableSwitchMixture | MeasurableIfElse):
         return None
 
-    return MeasurableIfElse(n_outs=op.n_outs)(if_var, then_rv, else_rv, return_list=True)
+    supp_axes = get_support_axes(expr)
+    query = node.op
+    if supp_axes and not isinstance(query, LogprobQuery):
+        return None
 
+    cond, *branches = expr.owner.inputs
+    if isinstance(op, MeasurableIfElse):
+        index = expr.owner.outputs.index(expr)
+        true_branch, false_branch = branches[index], branches[index + op.n_outs]
+    else:
+        true_branch, false_branch = branches
 
-early_measurable_ir_rewrites_db.register(
-    "split_valued_ifelse",
-    split_valued_ifelse,
-    "basic",
-    "mixture",
-)
+    query = type(query)(query.infer_result_type(expr, value, supp_axes))
+    true_result = _mixture_branch_query(query, true_branch, value, supp_axes)
+    false_result = _mixture_branch_query(query, false_branch, value, supp_axes)
+    if isinstance(op, MeasurableIfElse):
+        result = ifelse(cond, true_result, false_result)
+    else:
+        result = switch(pt.squeeze(cond, axis=supp_axes), true_result, false_result)
+    if isinstance(query, LogprobQuery) and (name := expr.name or value.name):
+        result.name = f"{name}_logprob"
+    return [result]
+
 
 measurable_ir_rewrites_db.register(
-    "find_measurable_ifelse_mixture",
-    find_measurable_ifelse_mixture,
-    "basic",
-    "mixture",
+    "find_measurable_index_mixture", find_measurable_index_mixture, "basic", "mixture"
 )
-
-
-@_logprob.register(MeasurableIfElse)
-def logprob_ifelse(op, values, if_var, rv_then, rv_else, **kwargs):
-    """Compute the log-likelihood graph for an `IfElse`."""
-    [value] = values
-    logps_then = _logprob_helper(rv_then, value, **kwargs)
-    logps_else = _logprob_helper(rv_else, value, **kwargs)
-    return ifelse(if_var, logps_then, logps_else)
+logprob_query_rewrites_db.register(
+    "measurable_index_mixture_query", measurable_index_mixture_query, "basic", "mixture"
+)
+measurable_ir_rewrites_db.register(
+    "find_measurable_switch_mixture", find_measurable_switch_mixture, "basic", "mixture"
+)
+measurable_ir_rewrites_db.register(
+    "find_measurable_ifelse_mixture", find_measurable_ifelse_mixture, "basic", "mixture"
+)
+logprob_query_rewrites_db.register(
+    "measurable_conditional_mixture_query", measurable_conditional_mixture_query, "basic", "mixture"
+)

@@ -78,12 +78,12 @@ def invert_cumsum(fgraph, node):
 class MeasurableCumsum(MeasurableOp, CumOp):
     """A placeholder used to specify a log-likelihood for a cumsum sub-graph."""
 
-    __props__ = (*CumOp.__props__, "input_supp_axes", "measure_kind")
+    __props__ = (*CumOp.__props__, "input_supp_axes", "supp_axes", "measure_kind")
 
-    def __init__(self, axis, *, input_supp_axes, measure_kind):
+    def __init__(self, axis, *, input_supp_axes, supp_axes, measure_kind):
         super().__init__(axis, mode="add")
         self.input_supp_axes = input_supp_axes
-        self.supp_axes = tuple(sorted({axis, *input_supp_axes}))
+        self.supp_axes = supp_axes
         self.measure_kind = measure_kind
 
 
@@ -128,9 +128,11 @@ def find_measurable_cumsums(fgraph, node) -> list[TensorVariable] | None:
     if input_supp_axes is None:
         return None
 
+    axis = node.op.axis or 0
     new_op = MeasurableCumsum(
-        axis=node.op.axis or 0,
+        axis=axis,
         input_supp_axes=input_supp_axes,
+        supp_axes=tuple(sorted({axis, *input_supp_axes})),
         measure_kind=get_measure_kind(base_rv),
     )
     new_rv = new_op.make_node(base_rv).default_output()
