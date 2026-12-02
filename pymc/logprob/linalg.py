@@ -24,8 +24,52 @@ from pymc.logprob.abstract import (
     get_measure_kind,
     get_support_axes,
 )
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.rewriting import (
+    inversion_rewrites_db,
+    logprob_query_rewrites_db,
+    measurable_ir_rewrites_db,
+)
 from pymc.logprob.utils import check_potential_measurability, filter_measurable_variables
+
+
+def matmul_has_inverse_shape(matrix, inp, out):
+    """Check that the coefficient can be square and the input is not broadcast."""
+    rows, cols = matrix.type.shape[-2:]
+    return (rows is None or cols is None or rows == cols) and (
+        inp.type.broadcastable[:-2] == out.type.broadcastable[:-2]
+    )
+
+
+def inverse_matmul(matrix, value, *, invert_right):
+    """Solve for the right or left operand given the matrix product."""
+    if invert_right:
+        return pt.linalg.solve(matrix, value)
+    return pt.linalg.solve(matrix.mT, value.mT).mT
+
+
+@node_rewriter([_matmul])
+def invert_matmul(fgraph, node):
+    [out] = node.outputs
+    value = ConditioningRewriter.conditioning_value(fgraph, out)
+    if value is None:
+        return None
+
+    left, right = node.inputs
+    left_stochastic = ConditioningRewriter.has_stochastic_ancestor([left])
+    right_stochastic = ConditioningRewriter.has_stochastic_ancestor([right])
+    if left_stochastic == right_stochastic:
+        return None
+
+    matrix, inp = (left, right) if right_stochastic else (right, left)
+    if (
+        inp.dtype != value.dtype
+        or not inp.dtype.startswith("float")
+        or not matmul_has_inverse_shape(matrix, inp, out)
+    ):
+        return None
+
+    return {inp: inverse_matmul(matrix, value, invert_right=right_stochastic)}
 
 
 class MeasurableMatMul(MeasurableBlockwise):
@@ -51,12 +95,11 @@ def measurable_matmul_query(fgraph, node):
     left, right = expr.owner.inputs
     if op.right_measurable:
         A, x = left, right
-        x_value = pt.linalg.solve(A, y_value)
         repetitions = y_value.shape[-1]
     else:
         x, A = left, right
-        x_value = pt.linalg.solve(A.mT, y_value.mT).mT
         repetitions = y_value.shape[-2]
+    x_value = inverse_matmul(A, y_value, invert_right=op.right_measurable)
 
     query = node.op
     result_type = query.infer_result_type(expr, y_value, op.supp_axes)
@@ -95,19 +138,10 @@ def find_measurable_matmul(fgraph, node):
     if input_supp_axes is None or get_measure_kind(measurable_input) is not MeasureKind.CONTINUOUS:
         return None
 
-    # Check the measurable input is not broadcasted
-    if measurable_input.type.broadcastable[:-2] != out.type.broadcastable[:-2]:
-        return None
-
     right_measurable = measurable_input is right
     A = left if right_measurable else right
 
-    # Check if the static shape already reveals a non-square matrix,
-    if (
-        A.type.shape[-1] is not None
-        and A.type.shape[-2] is not None
-        and A.type.shape[-1] != A.type.shape[-2]
-    ):
+    if not matmul_has_inverse_shape(A, measurable_input, out):
         return None
 
     # Check the other input is not potentially measurable
@@ -133,3 +167,4 @@ measurable_ir_rewrites_db.register(
 logprob_query_rewrites_db.register(
     "measurable_matmul_query", measurable_matmul_query, "basic", "linalg"
 )
+inversion_rewrites_db.register("invert_matmul", invert_matmul, "basic", "linalg")

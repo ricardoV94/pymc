@@ -609,6 +609,35 @@ def measurable_identity_query(fgraph, node):
     return [node.op(base_var, pt.as_tensor_variable(value))]
 
 
+def inverse_join_split_dims(expr: TensorVariable, value: TensorVariable) -> TensorVariable:
+    """Undo a join or split of tensor dimensions."""
+    op, base_var, *_ = expr.owner_op_and_inputs
+    if isinstance(op, JoinDims):
+        [base_shape] = get_symbolic_rv_shapes([base_var])
+        unjoined_shape = [base_shape[i] for i in op.axis_range]
+        return split_dims(value, shape=unjoined_shape, axis=op.start_axis)
+
+    n_axes = expr.ndim - base_var.ndim + 1
+    return join_dims(value, start_axis=op.axis, n_axes=n_axes)
+
+
+@node_rewriter([JoinDims, SplitDims])
+def invert_join_split_dims(fgraph, node):
+    [out] = node.outputs
+    value = ConditioningRewriter.conditioning_value(fgraph, out)
+    if value is None:
+        return None
+
+    if isinstance(node.op, SplitDims):
+        [shape] = resolve_shapes([out.shape])
+        value = pt.specify_shape(value, tuple(shape))
+
+    inverse = inverse_join_split_dims(out, value)
+    if ConditioningRewriter.has_stochastic_ancestor([inverse]):
+        return None
+    return {node.inputs[0]: inverse}
+
+
 class MeasurableJoinDims(MeasurableOp, JoinDims):
     """Join dimensions, absorbing any merged batch axes into the support if needed."""
 
@@ -624,11 +653,10 @@ class MeasurableJoinDims(MeasurableOp, JoinDims):
 class MeasurableSplitDims(MeasurableOp, SplitDims):
     """Split a dimension into axes of the same kind as the original axis."""
 
-    __props__ = (*SplitDims.__props__, "n_axes", "input_supp_axes", "supp_axes", "measure_kind")
+    __props__ = (*SplitDims.__props__, "input_supp_axes", "supp_axes", "measure_kind")
 
-    def __init__(self, axis, n_axes, *, input_supp_axes, supp_axes, measure_kind):
+    def __init__(self, axis, *, input_supp_axes, supp_axes, measure_kind):
         super().__init__(axis)
-        self.n_axes = n_axes
         self.input_supp_axes = input_supp_axes
         self.supp_axes = supp_axes
         self.measure_kind = measure_kind
@@ -681,7 +709,6 @@ def find_measurable_join_split_dims(fgraph, node) -> list[TensorVariable] | None
         )
         measurable_op = MeasurableSplitDims(
             axis,
-            n_axes,
             input_supp_axes=input_supp_axes,
             supp_axes=supp_axes,
             measure_kind=measure_kind,
@@ -705,9 +732,7 @@ def measurable_join_dims_query(fgraph, node):
         return None
 
     [base_var] = expr.owner.inputs
-    [base_shape] = get_symbolic_rv_shapes([base_var])
-    unjoined_shape = [base_shape[i] for i in op.axis_range]
-    unjoined_value = split_dims(value, shape=unjoined_shape, axis=op.start_axis)
+    unjoined_value = inverse_join_split_dims(expr, value)
     result = query.with_inferred_result_type(base_var, unjoined_value, op.input_supp_axes)
 
     result_axes = query.result_axes(base_var.ndim, op.input_supp_axes)
@@ -728,7 +753,7 @@ def measurable_split_dims_query(fgraph, node):
         return None
 
     base_var, shape = expr.owner.inputs
-    joined_value = join_dims(value, start_axis=op.axis, n_axes=op.n_axes)
+    joined_value = inverse_join_split_dims(expr, value)
     query = node.op
     result = query.with_inferred_result_type(base_var, joined_value, op.input_supp_axes)
     result_axes = query.result_axes(base_var.ndim, op.input_supp_axes)
@@ -811,3 +836,4 @@ inversion_rewrites_db.register("invert_join", invert_join, "basic", "tensor")
 inversion_rewrites_db.register("invert_split", invert_split, "basic", "tensor")
 inversion_rewrites_db.register("invert_dimshuffle", invert_dimshuffle, "basic", "tensor")
 inversion_rewrites_db.register("invert_reshape", invert_reshape, "basic", "tensor")
+inversion_rewrites_db.register("invert_join_split_dims", invert_join_split_dims, "basic", "tensor")
