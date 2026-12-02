@@ -41,7 +41,7 @@ from pymc.distributions.shape_utils import change_dist_size
 from pymc.distributions.transforms import _default_transform
 from pymc.distributions.truncated import Truncated, TruncatedRV, _truncated
 from pymc.exceptions import TruncationError
-from pymc.logprob.abstract import _icdf
+from pymc.logprob.abstract import MeasureKind, _icdf
 from pymc.logprob.basic import logcdf, logp
 from pymc.logprob.transforms import IntervalTransform
 from pymc.logprob.utils import ParameterValueError
@@ -75,7 +75,7 @@ def icdf_normal_customdist(loc, scale, name=None, size=None):
     def dist(loc, scale, size):
         return loc + icdf_normal(size=size) * scale
 
-    x = CustomDist.dist(loc, scale, dist=dist, size=size)
+    x = CustomDist.dist(loc, scale, dist=dist, size=size, measure_kind=MeasureKind.CONTINUOUS)
     x.name = name
     return x
 
@@ -84,7 +84,7 @@ def rejection_normal_customdist(loc, scale, name=None, size=None):
     def dist(loc, scale, size):
         return loc + rejection_normal(size=size) * scale
 
-    x = CustomDist.dist(loc, scale, dist=dist, size=size)
+    x = CustomDist.dist(loc, scale, dist=dist, size=size, measure_kind=MeasureKind.CONTINUOUS)
     x.name = name
     return x
 
@@ -373,6 +373,31 @@ def test_truncation_discrete_logcdf(op_type, lower, upper):
             assert np.isclose(xt_logcdf_fn(test_xt_v), ref_xt_logcdf(test_xt_v))
 
 
+def test_truncated_float_discrete_lower_bound():
+    def dist(size):
+        return icdf_geometric(0.5, size=size).astype(pytensor.config.floatX) + 0.25
+
+    base = CustomDist.dist(dist=dist, measure_kind=MeasureKind.DISCRETE)
+    truncated = Truncated.dist(base, lower=2.25, upper=4.25)
+    ref = scipy.stats.geom(0.5)
+    expected = ref.logpmf(2) - np.log(ref.cdf(4) - ref.cdf(1))
+
+    np.testing.assert_allclose(logp(truncated, 2.25).eval(), expected, rtol=1e-6)
+    np.testing.assert_allclose(logcdf(truncated, 2.25).eval(), expected, rtol=1e-6)
+    assert _default_transform(truncated.owner.op, truncated) is None
+
+
+def test_lower_truncation_unknown_measure_uses_rejection():
+    base = CustomDist.dist(dist=lambda size: icdf_normal(size=size))
+    truncated = Truncated.dist(base, lower=0, upper=1)
+    assert any(isinstance(node.op, Scan) for node in truncated.owner.op.fgraph.toposort())
+    draws = draw(truncated, draws=5, random_seed=1)
+    assert np.all((0 <= draws) & (draws <= 1))
+
+    with pytest.raises(NotImplementedError):
+        logp(truncated, 0.5)
+
+
 def test_truncation_exceptions():
     with pytest.raises(ValueError, match="lower and upper cannot both be None"):
         Truncated.dist(pt.random.normal())
@@ -574,7 +599,7 @@ def test_truncated_multiple_rngs():
         )
 
     upper = 0.1
-    x = CustomDist.dist(dist=mix_dist_fn)
+    x = CustomDist.dist(dist=mix_dist_fn, measure_kind=MeasureKind.CONTINUOUS)
     x_trunc = Truncated.dist(x, lower=0, upper=upper, shape=(5,))
 
     # Mixture doesn't have an icdf method, so TruncatedRV uses a RejectionSampling representation
