@@ -705,32 +705,23 @@ class TestTransformedConditionalLogp:
                     reason="The POC branch has disabled i0e for VonMises logp", raises=NameError
                 ),
             ),
-            pytest.param(
+            (
                 pt.random.dirichlet,
                 (np.array([0.7, 0.3]),),
                 lambda alpha: stats.dirichlet(alpha),
                 (),
-                marks=pytest.mark.xfail(
-                    reason="The prototype does not infer the query result rank"
-                ),
             ),
-            pytest.param(
+            (
                 pt.random.dirichlet,
                 (np.array([[0.7, 0.3], [0.9, 0.1]]),),
                 lambda alpha: DirichletScipyDist(alpha),
                 None,
-                marks=pytest.mark.xfail(
-                    reason="The prototype does not infer the query result rank"
-                ),
             ),
-            pytest.param(
+            (
                 pt.random.dirichlet,
                 (np.array([0.3, 0.7]),),
                 lambda alpha: DirichletScipyDist(alpha),
                 (3, 2),
-                marks=pytest.mark.xfail(
-                    reason="The prototype does not infer the query result rank"
-                ),
             ),
         ],
     )

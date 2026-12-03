@@ -313,8 +313,11 @@ def rewrite_logprob_queries(
 
     for rv, value in rv_values.items():
         ir_rv = memo.get(rv)
-        ir_value = cloned_values[value]
-        if ir_rv is None or not ir_rv.type.is_super(ir_value.type):
+        if ir_rv is None:
+            continue
+        # Refine the value's shape to preserve the static dimensions of existing clients.
+        ir_value = ir_rv.type.convert_variable(cloned_values[value])
+        if ir_value is None or not ir_rv.type.is_super(ir_value.type):
             continue
         for client, idx in list(fgraph.clients.get(ir_rv, ())):
             if not (isinstance(client.op, AbstractLogprobQuery) and idx == 0):

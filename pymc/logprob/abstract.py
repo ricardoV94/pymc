@@ -410,6 +410,8 @@ class LogCCDFQuery(AbstractLogprobQuery):
 
 class ICDFQuery(AbstractLogprobQuery):
     def result_axes(self, ndim, supp_axes):
+        # The quantile result retains the RV's support axes. The shared type
+        # inference currently expects the probability input to have those axes too.
         return tuple(range(ndim))
 
     def result_dtype(self, expr):
