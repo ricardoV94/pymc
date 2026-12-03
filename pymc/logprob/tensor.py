@@ -69,6 +69,7 @@ from pymc.logprob.utils import (
     check_potential_measurability,
     filter_measurable_variables,
     has_shared_measurable_ancestors,
+    wrap_deterministic_components,
 )
 from pymc.pytensorf import get_symbolic_rv_shapes, resolve_shapes
 
@@ -100,11 +101,8 @@ def find_measurable_stacks(fgraph, node):
     if isinstance(node.op, MeasurableOp):
         return None
 
-    components = node.inputs
-    if not components or len(filter_measurable_variables(components)) != len(components):
-        return None
-
-    if has_shared_measurable_ancestors(components):
+    components = wrap_deterministic_components(node.inputs)
+    if components is None or has_shared_measurable_ancestors(node.inputs):
         return None
 
     kinds = {get_measure_kind(var) for var in components}

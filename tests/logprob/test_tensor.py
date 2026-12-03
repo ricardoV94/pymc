@@ -104,7 +104,6 @@ def test_measurable_make_vector():
     assert np.isclose(make_vector_logp_eval.sum(), ref_logp_eval_eval)
 
 
-@pytest.mark.xfail(reason="Composite queries with deterministic operands are deferred")
 def test_measurable_make_vector_with_constant_input():
     base1_rv = pt.random.normal(name="base1")
     base2_rv = pt.random.halfnormal(name="base2")
@@ -230,7 +229,6 @@ def test_measurable_join_interdependent(reverse):
     )
 
 
-@pytest.mark.xfail(reason="Composite queries with deterministic operands are deferred")
 def test_measurable_join_with_constant_input():
     base1_rv = pt.random.normal(size=(2,), name="base1")
     base2_rv = pt.random.exponential(size=(3,), name="base2")

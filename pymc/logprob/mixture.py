@@ -78,9 +78,11 @@ from pymc.logprob.rewriting import (
     subtensor_ops,
 )
 from pymc.logprob.utils import (
+    DiracDelta,
     check_potential_measurability,
     filter_measurable_variables,
     has_shared_measurable_ancestors,
+    wrap_deterministic_components,
 )
 
 
@@ -291,7 +293,8 @@ def find_measurable_index_mixture(fgraph, node):
     if mixture_rvs is None:
         return None
 
-    if len(filter_measurable_variables(mixture_rvs)) != len(mixture_rvs):
+    mixture_rvs = wrap_deterministic_components(mixture_rvs)
+    if mixture_rvs is None:
         return None
 
     branch_axes = tuple(map(get_support_axes, mixture_rvs))
@@ -448,12 +451,19 @@ def find_measurable_switch_mixture(fgraph, node):
         return None
 
     cond, *branches = node.inputs
-    if len(filter_measurable_variables(branches)) != 2 or check_potential_measurability([cond]):
+    if check_potential_measurability([cond]):
+        return None
+    branches = wrap_deterministic_components(branches)
+    if branches is None:
         return None
 
     # Elemwise has already padded the input ranks to the output rank.
     output_broadcastable = node.outputs[0].type.broadcastable
-    if any(branch.type.broadcastable != output_broadcastable for branch in branches):
+    if any(
+        branch.type.broadcastable != output_broadcastable
+        for branch in branches
+        if not isinstance(branch.owner_op, DiracDelta)
+    ):
         return None
 
     true_axes, false_axes = map(get_support_axes, branches)
