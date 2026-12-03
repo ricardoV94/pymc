@@ -41,30 +41,74 @@ from typing import cast
 import numpy as np
 import pytensor.tensor as pt
 
+from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import node_rewriter
 from pytensor.scan.op import Scan
-from pytensor.scan.rewriting import scan_eqopt1, scan_eqopt2
+from pytensor.scan.rewriting import scan_eqopt1, scan_eqopt2, scan_remove_unused
 from pytensor.scan.utils import ScanArgs
 from pytensor.tensor.basic import AllocEmpty
+from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.random.type import RandomType
-from pytensor.tensor.subtensor import IncSubtensor, Subtensor
+from pytensor.tensor.subtensor import (
+    IncSubtensor,
+    Subtensor,
+    as_index_literal,
+    indices_from_subtensor,
+)
+from pytensor.tensor.type import TensorType
 from pytensor.tensor.variable import TensorVariable
 
-from pymc.logprob.abstract import MeasurableOp, _logprob
+from pymc.logprob.abstract import (
+    LogprobQuery,
+    MeasurableOp,
+    MeasureKind,
+    get_measure_kind,
+    get_support_axes,
+)
 from pymc.logprob.basic import conditional_logp
 from pymc.logprob.rewriting import (
+    final_ir_rewrites_db,
+    logprob_rewrites_basic_query,
     logprob_rewrites_db,
     measurable_ir_rewrites_db,
 )
-from pymc.logprob.utils import get_related_valued_nodes, replace_rvs_by_values
+from pymc.logprob.utils import check_potential_measurability, replace_rvs_by_values
 
 
 class MeasurableScan(MeasurableOp, Scan):
-    """A placeholder used to specify a log-likelihood for a scan sub-graph."""
+    """Scan with measure metadata for its sequence outputs."""
+
+    def __init__(self, base_op, output_supp_axes, output_measure_kinds, step_measure_kinds):
+        self.output_supp_axes = output_supp_axes
+        self.output_measure_kinds = output_measure_kinds
+        self.step_measure_kinds = step_measure_kinds
+        inner_graph = base_op.fgraph.unfreeze()
+        super().__init__(
+            inner_graph.inputs,
+            inner_graph.outputs,
+            base_op.info,
+            mode=base_op.mode,
+            truncate_gradient=base_op.truncate_gradient,
+            name=base_op.name,
+            profile=base_op.profile,
+            allow_gc=base_op.allow_gc,
+            strict=base_op.strict,
+        )
 
     def __str__(self):
         """Return a string representation of the object."""
         return f"Measurable{super().__str__()}"
+
+
+class MeasurableScanTail(MeasurableOp, Subtensor):
+    """The sequence of Scan steps with the initial taps removed."""
+
+    __props__ = (*Subtensor.__props__, "supp_axes", "measure_kind")
+
+    def __init__(self, idx_list, supp_axes, measure_kind):
+        super().__init__(idx_list)
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
 
 def convert_outer_out_to_in(
@@ -290,12 +334,12 @@ def construct_scan(scan_args: ScanArgs, **kwargs) -> tuple[list[TensorVariable],
     return node.outputs, updates
 
 
-def get_initval_from_scan_tap_input(inp) -> TensorVariable:
+def get_initval_from_scan_tap_input(inp, n_initial) -> TensorVariable:
     """Get initval from the buffer allocated to tap (recurring) inputs.
 
     Raises ValueError, if input does not correspond to expected graph.
     """
-    if not isinstance(inp.owner.op, IncSubtensor) and inp.owner.op.set_instead_of_inc:
+    if not isinstance(inp.owner_op, IncSubtensor) or not inp.owner_op.set_instead_of_inc:
         raise ValueError
 
     idx_list = inp.owner.op.idx_list
@@ -312,169 +356,216 @@ def get_initval_from_scan_tap_input(inp) -> TensorVariable:
         raise ValueError
 
     empty, initval, _ = inp.owner.inputs
-    if not isinstance(empty.owner.op, AllocEmpty):
+    if not isinstance(empty.owner_op, AllocEmpty):
         raise ValueError
 
+    # Canonicalization can replace a broadcastable initial tensor with a scalar.
+    if initval.ndim != inp.ndim or (initval.type.shape[0] == 1 and n_initial != 1):
+        initval = pt.broadcast_to(initval, (n_initial, *empty.owner.inputs[1:]))
     return initval
 
 
-@_logprob.register(MeasurableScan)
-def logprob_scan(op, values, *inputs, name=None, **kwargs):
-    new_node = op.make_node(*inputs)
-    # clone=True thaws the frozen inner graph into a mutable copy
-    scan_args = ScanArgs.from_node(new_node, clone=True)
-    rv_outer_outs = get_random_outer_outputs(scan_args)
-
-    # values = (pt.zeros(11)[1:].set(values[0]),)
-    # For random variable sequences with taps, we need to place the value variable in the
-    # input tensor that contains the initial state and the empty buffer for the output
-    values = list(values)
-    var_indices, outer_rvs, inner_rvs = zip(*rv_outer_outs)
-    for inp, out in zip(
-        scan_args.outer_in_sit_sot + scan_args.outer_in_mit_sot,
-        scan_args.outer_out_sit_sot + scan_args.outer_out_mit_sot,
-    ):
-        if out not in outer_rvs:
-            continue
-
-        # Tap inputs should be a SetSubtensor(empty()[:start], initial_value)
-        # We will replace it by Join(axis=0, initial_value, value)
-        initval = get_initval_from_scan_tap_input(inp)
-        idx = outer_rvs.index(out)
-        values[idx] = pt.join(0, initval, values[idx])
-
-    value_map = dict(zip(outer_rvs, values))
-
-    def create_inner_out_logp(value_map: dict[TensorVariable, TensorVariable]) -> TensorVariable:
-        """Create a log-likelihood inner-output for a `Scan`."""
-        logp_parts = conditional_logp(value_map, warn_rvs=False)
-        return logp_parts.values()
-
-    logp_scan_args = convert_outer_out_to_in(
-        scan_args,
-        outer_rvs,
-        value_map,
-        inner_out_fn=create_inner_out_logp,
-    )
-
-    # Remove the shared variables corresponding to replaced terms.
-
-    # TODO FIXME: This is a really dirty approach, because it effectively
-    # assumes that all sampling is being removed, and, thus, all shared updates
-    # relating to `RandomType`s.  Instead, we should be more precise and only
-    # remove the `RandomType`s associated with `values`.
-    logp_scan_args.outer_in_shared = [
-        i for i in logp_scan_args.outer_in_shared if not isinstance(i.type, RandomType)
-    ]
-    logp_scan_args.inner_in_shared = [
-        i for i in logp_scan_args.inner_in_shared if not isinstance(i.type, RandomType)
-    ]
-    logp_scan_args.inner_out_shared = [
-        i for i in logp_scan_args.inner_out_shared if not isinstance(i.type, RandomType)
-    ]
-    # XXX TODO: Remove this properly
-    # logp_scan_args.outer_out_shared = []
-
-    logp_scan_out, _updates = construct_scan(logp_scan_args, mode=op.mode)
-
-    # Return only the logp outputs, not any potentially carried states
-    logp_outputs = logp_scan_out[-len(values) :]
-
-    if len(logp_outputs) == 1:
-        return logp_outputs[0]
-    return logp_outputs
+def scan_recurrence(node):
+    """Map each recurring sequence to its history buffer and number of initial steps."""
+    op = node.op
+    return {
+        out: (buffer, -min(taps))
+        for out, buffer, taps in zip(
+            op.outer_mitsot_outs(node.outputs) + op.outer_sitsot_outs(node.outputs),
+            op.outer_mitsot(node.inputs) + op.outer_sitsot(node.inputs),
+            op.info.mit_sot_in_slices + op.info.sit_sot_in_slices,
+            strict=True,
+        )
+    }
 
 
-@node_rewriter([Scan, Subtensor])
+def scan_tail_source(rv):
+    """Return the raw Scan output for a slice that drops exactly the initial taps."""
+    if not isinstance(rv.owner_op, Subtensor):
+        return None
+
+    raw, *indices = rv.owner.inputs
+    if not isinstance(raw.owner_op, Scan):
+        return None
+
+    recurrence = scan_recurrence(raw.owner).get(raw)
+    if recurrence is None:
+        return None
+
+    _, n_initial = recurrence
+    try:
+        index = tuple(map(as_index_literal, indices_from_subtensor(indices, rv.owner_op.idx_list)))
+    except NotScalarConstantError:
+        return None
+    if index == (slice(n_initial, None),):
+        return raw
+    return None
+
+
+@node_rewriter([Scan])
 def find_measurable_scans(fgraph, node):
-    r"""Find `Scan`\s for which a `logprob` can be computed."""
-    if isinstance(node.op, Subtensor):
-        node = node.inputs[0].owner
-        if not (node and isinstance(node.op, Scan)):
+    op = node.op
+    if isinstance(op, MeasurableScan) or op.info.as_while or op.info.n_mit_mot:
+        return None
+    if not check_potential_measurability(op.inner_outputs):
+        return None
+
+    # Inner recognition is only for metadata. Materialization uses the original
+    # inner graph so it can condition on the actually queried outputs together.
+    inner_graph = op.fgraph.unfreeze()
+    inner_rewrites = logprob_rewrites_basic_query.excluding("logprob_queries", "final_ir_rewrites")
+    logprob_rewrites_db.query(inner_rewrites).rewrite(inner_graph)
+    output_axes = [None] * len(node.outputs)
+    output_kinds = [None] * len(node.outputs)
+    step_kinds = [None] * len(node.outputs)
+    recurrence = scan_recurrence(node)
+    sequence_outputs = (*recurrence, *op.outer_nitsot_outs(node.outputs))
+    mapping = op.get_oinp_iinp_iout_oout_mappings()["inner_out_from_outer_out"]
+    for out in sequence_outputs:
+        idx = node.outputs.index(out)
+        (inner_idx,) = mapping[idx]
+        inner_rv = inner_graph.outputs[inner_idx]
+        axes = get_support_axes(inner_rv)
+        kind = get_measure_kind(inner_rv)
+        if axes is not None:
+            output_axes[idx] = tuple(axis + 1 for axis in axes)
+        step_kinds[idx] = kind
+        if out not in recurrence:
+            output_kinds[idx] = kind
+        else:
+            buffer, _ = recurrence[out]
+            if kind is not None and not check_potential_measurability([buffer]):
+                # The full path also contains the fixed initial steps.
+                output_kinds[idx] = (
+                    MeasureKind.DISCRETE if kind == MeasureKind.DISCRETE else MeasureKind.MIXED
+                )
+
+    if all(axes is None for axes in output_axes) and all(kind is None for kind in step_kinds):
+        return None
+    measurable_op = MeasurableScan(op, tuple(output_axes), tuple(output_kinds), tuple(step_kinds))
+    return measurable_op.make_node(*node.inputs).outputs
+
+
+@node_rewriter([Subtensor])
+def find_measurable_scan_tails(fgraph, node):
+    if isinstance(node.op, MeasurableScanTail):
+        return None
+
+    raw = scan_tail_source(node.outputs[0])
+    if raw is None or not isinstance(raw.owner_op, MeasurableScan):
+        return None
+
+    idx = raw.owner.outputs.index(raw)
+    axes = get_support_axes(raw)
+    kind = raw.owner_op.step_measure_kinds[idx]
+    if axes is not None or kind is not None:
+        return [MeasurableScanTail(node.op.idx_list, axes, kind)(*node.inputs)]
+    return None
+
+
+@node_rewriter([LogprobQuery])
+def materialize_scan_queries(fgraph, node):
+    expr, _ = node.inputs
+    raw = scan_tail_source(expr)
+    scan_node = expr.owner if raw is None else raw.owner
+    if scan_node is None or not isinstance(op := scan_node.op, Scan):
+        return None
+    if op.info.as_while or op.info.n_mit_mot:
+        return None
+
+    recurrence = scan_recurrence(scan_node)
+    sequence_outputs = (*recurrence, *op.outer_nitsot_outs(scan_node.outputs))
+    values = {}
+    queries = []
+    initial_checks = {}
+    for out in sequence_outputs:
+        candidates = [out]
+        if out in recurrence:
+            candidates.extend(
+                client.outputs[0]
+                for client, index in fgraph.clients[out]
+                if index == 0
+                and isinstance(client.op, Subtensor)
+                and scan_tail_source(client.outputs[0]) is out
+            )
+        clients = [
+            client
+            for candidate in candidates
+            for client, index in fgraph.clients[candidate]
+            if index == 0 and isinstance(client.op, LogprobQuery)
+        ]
+        if not clients:
+            continue
+        if len(clients) != 1:
             return None
 
-    if isinstance(node.op, MeasurableScan):
+        query = clients[0]
+        rv, value = query.inputs
+        # The logp Scan reads axis 0 as time and passes the remaining axes to one step.
+        # An extra leading batch axis would be read as time.
+        if value.ndim != rv.ndim:
+            return None
+        if out in recurrence:
+            buffer, n_initial = recurrence[out]
+            try:
+                initial = get_initval_from_scan_tap_input(buffer, n_initial)
+            except ValueError:
+                return None
+            if rv is out:
+                axes = get_support_axes(out)
+                if axes is None or check_potential_measurability([initial]):
+                    return None
+                initial_matches = pt.eq(value[:n_initial], initial).all(axis=axes)
+                initial_checks[query] = pt.where(initial_matches, 0.0, -np.inf)
+                value = value[n_initial:]
+            value = pt.concatenate([initial, value], axis=0)
+
+        queries.append(query)
+        values[out] = value
+
+    if node not in queries:
         return None
 
-    if node.op.info.as_while:  # May work but we haven't tested it
+    # ScanArgs clones the frozen inner graph before substituting the observations.
+    scan_args = ScanArgs.from_node(scan_node, clone=True)
+
+    def inner_logps(inner_values):
+        if len(inner_values) != len(queries):
+            raise NotImplementedError("Multiple Scan queries on the same inner output")
+        return conditional_logp(inner_values, warn_rvs=False).values()
+
+    try:
+        logp_args = convert_outer_out_to_in(scan_args, values, values, inner_logps)
+    except NotImplementedError:
         return None
 
-    if node.op.info.n_mit_mot > 0:
+    n_queries = len(queries)
+    logp_outputs, _ = construct_scan(logp_args, mode=op.mode)
+    logp_node = logp_outputs[0].owner
+    factors = logp_node.op.outer_nitsot_outs(logp_outputs)[-n_queries:]
+    # Keep only the outputs and recurrent state needed by the requested factors.
+    logp_graph = FunctionGraph(outputs=factors, clone=False)
+    if pruned := scan_remove_unused.transform(logp_graph, logp_node):
+        factors = [pruned.get(factor, factor) for factor in factors]
+    if check_potential_measurability(factors[0].owner.op.inner_outputs):
         return None
 
-    scan_args = ScanArgs.from_node(node)
-
-    # TODO: Check what outputs are actually needed for ValuedRVs more than one node deep
-
-    # To make the inner graph measurable, we need to know which inner outputs we are conditioning on from the outside
-    # If there is only one output, we could always try to make it measurable, but with more outputs it would be ambiguous.
-    # For example, if we have out1 = normal() and out2 = out1 + const, it's valid to condition on either (but not both).
-
-    # Find outputs of scan that are directly valued.
-    # These must be mapping outputs, such as `outputs_info = [None]` (i.e, no recurrence nit_sot outputs)
-    direct_valued_outputs = [
-        valued_node.inputs[0] for valued_node in get_related_valued_nodes(fgraph, node)
-    ]
-    if not all(valued_out in scan_args.outer_out_nit_sot for valued_out in direct_valued_outputs):
-        return None
-
-    # Find indirect (sliced) outputs of scan that are valued.
-    # These must be recurring outputs, such as `outputs_info = [{"initial": x0, "taps": [-1]}]` (i.e, recurring sit-sot or mit-sot outputs)
-    # For these outputs, the scan helper returns `out[abs(min(taps)):]` (out[:abs(min(taps))] includes the initial values)
-    # This means that it's a Subtensor output, not a direct Scan output, that the user requests the logp of.
-    sliced_valued_outputs = [
-        client.outputs[0]
-        for out in node.outputs
-        for client, _ in fgraph.clients[out]
-        if (isinstance(client.op, Subtensor) and get_related_valued_nodes(fgraph, client))
-    ]
-    indirect_valued_outputs = [out.owner.inputs[0] for out in sliced_valued_outputs]
-    if not all(
-        (valued_out in scan_args.outer_out_sit_sot or valued_out in scan_args.outer_out_mit_sot)
-        for valued_out in indirect_valued_outputs
-    ):
-        return None
-
-    valued_outputs = direct_valued_outputs + indirect_valued_outputs
-
-    if not valued_outputs:
-        return None
-
-    valued_output_idxs = [node.outputs.index(out) for out in valued_outputs]
-
-    # Make inner graph measurable
-    # The inner graph of the Scan is frozen, so we work on a mutable clone
-    clone_fgraph = node.op.fgraph.unfreeze()
-    inner_inps = clone_fgraph.inputs
-    inner_outs = clone_fgraph.outputs
-    mapping = node.op.get_oinp_iinp_iout_oout_mappings()["inner_out_from_outer_out"]
-    inner_rvs = [inner_outs[mapping[idx][-1]] for idx in valued_output_idxs]
-    if not all(isinstance(rv.owner_op, MeasurableOp) for rv in inner_rvs):
-        return None
-
-    op = MeasurableScan(inner_inps, inner_outs, node.op.info, mode=copy(node.op.mode))
-    new_outs = op.make_node(*node.inputs).outputs
-
-    old_outs = node.outputs
     replacements = {}
-    for old_out, new_out in zip(old_outs, new_outs):
-        if old_out in indirect_valued_outputs:
-            # We sidestep the Subtensor operation, which is not relevant for the logp
-            sliced_idx = indirect_valued_outputs.index(old_out)
-            old_out = sliced_valued_outputs[sliced_idx]
-            replacements[old_out] = new_out
-        else:
-            replacements[old_out] = new_out
-
+    for query, term in zip(queries, factors, strict=True):
+        if query in initial_checks:
+            term = pt.concatenate([initial_checks[query].astype(term.dtype), term], axis=0)
+        [output] = query.outputs
+        if isinstance(query.op.result_type, TensorType):
+            term = output.type.filter_variable(term.astype(output.dtype))
+        replacements[output] = term
     return replacements
 
 
+measurable_ir_rewrites_db.register("find_measurable_scans", find_measurable_scans, "basic", "scan")
 measurable_ir_rewrites_db.register(
-    "find_measurable_scans",
-    find_measurable_scans,
-    "basic",
-    "scan",
+    "find_measurable_scan_tails", find_measurable_scan_tails, "basic", "scan"
 )
+final_ir_rewrites_db.register("materialize_scan_queries", materialize_scan_queries, "basic", "scan")
 
 # Add scan canonicalizations that aren't in the canonicalization DB
 logprob_rewrites_db.register("scan_eqopt1", scan_eqopt1, "basic", "scan")

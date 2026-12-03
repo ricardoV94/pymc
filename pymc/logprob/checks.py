@@ -140,6 +140,8 @@ def measurable_check_query(fgraph, node):
     query = node.op
     match expr.owner_op_and_inputs:
         case MeasurableSpecifyShape() as op, base_rv, *shape:
+            batch_ndim = max(value.ndim - expr.ndim, 0)
+            shape = (None,) * batch_ndim + tuple(shape)
             if isinstance(query, ICDFQuery):
                 quantile = query.with_inferred_result_type(base_rv, value, op.supp_axes or ())
                 return [pt.specify_shape(quantile, shape)]
@@ -147,6 +149,10 @@ def measurable_check_query(fgraph, node):
         case MeasurableCheckAndRaise() as op, base_rv, *conditions if isinstance(
             query, LogprobQuery
         ):
+            # We substitute the queried value into the original predicate graph.
+            # Its indexing and reductions still refer to axes of the original RV.
+            if value.ndim != expr.ndim:
+                return None
             conditions = replace_rvs_by_values(conditions, rvs_to_values={base_rv: value})
             value = CheckAndRaise(op.exc_type, op.msg)(value, *conditions)
         case _:

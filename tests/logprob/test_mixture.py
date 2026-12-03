@@ -60,7 +60,6 @@ from pymc.testing import assert_no_rvs
 from tests.logprob.utils import scipy_logprob
 
 
-@pytest.mark.xfail(reason="Joint queries for mixture components are deferred")
 def test_mixture_basics():
     def create_mix_model(size, axis):
         X_rv = pt.random.normal(0, 1, size=size, name="X")
@@ -827,7 +826,6 @@ def test_indexed_mixture_singleton_index():
     np.testing.assert_allclose(term.eval({index: [1], value: sample}), sp.norm(3).logpdf(sample))
 
 
-@pytest.mark.xfail(reason="Queries for the discrete mixture index are deferred")
 def test_mixture_with_DiracDelta():
     srng = pt.random.RandomStream(29833)
 
@@ -956,7 +954,6 @@ def test_switch_mixture_invalid_bcast():
     assert not isinstance(fgraph.outputs[0].owner.inputs[0].owner.op, MeasurableOp)
 
 
-@pytest.mark.xfail(reason="Composite queries with deterministic operands are deferred")
 def test_switch_mixture_constant_branch_broadcast_ok():
     t = pt.arange(10)
 

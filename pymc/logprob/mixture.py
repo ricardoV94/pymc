@@ -78,9 +78,11 @@ from pymc.logprob.rewriting import (
     subtensor_ops,
 )
 from pymc.logprob.utils import (
+    DiracDelta,
     check_potential_measurability,
     filter_measurable_variables,
     has_shared_measurable_ancestors,
+    wrap_deterministic_components,
 )
 
 
@@ -291,7 +293,8 @@ def find_measurable_index_mixture(fgraph, node):
     if mixture_rvs is None:
         return None
 
-    if len(filter_measurable_variables(mixture_rvs)) != len(mixture_rvs):
+    mixture_rvs = wrap_deterministic_components(mixture_rvs)
+    if mixture_rvs is None:
         return None
 
     branch_axes = tuple(map(get_support_axes, mixture_rvs))
@@ -364,7 +367,10 @@ def measurable_index_mixture_query(fgraph, node):
         full_indices = unflatten_index_variables(list(flat_indices), op.idx_list)
         bcast_indices = expand_indices(full_indices, original_shape)
 
-        logp_val = pt.empty(bcast_indices[0].shape, dtype=query.result_type.dtype)
+        batch_ndim = max(value.ndim - expr.ndim, 0)
+        shape = (*value.shape[:batch_ndim], *bcast_indices[0].shape)
+        value = pt.broadcast_to(value, shape)
+        logp_val = pt.empty(shape, dtype=query.result_type.dtype)
 
         for m, rv in enumerate(comp_rvs):
             idx_m_on_axis = pt.nonzero(pt.eq(bcast_indices[join_axis_val], m))
@@ -378,12 +384,13 @@ def measurable_index_mixture_query(fgraph, node):
             # do the lifting for everything at once, instead of
             # this intentional one-off?
             rv_m = rv_pull_down(rv[m_indices] if m_indices else rv)
-            val_m = value[idx_m_on_axis]
+            value_indices = (slice(None),) * batch_ndim + idx_m_on_axis
+            val_m = value[value_indices]
             # Masked indexing gives one batch entry per selected observation.
             logp_m = LogprobQuery(TensorType(query.result_type.dtype, shape=val_m.type.shape))(
                 rv_m, val_m
             )
-            logp_val = pt.set_subtensor(logp_val[idx_m_on_axis], logp_m)
+            logp_val = pt.set_subtensor(logp_val[value_indices], logp_m)
 
     else:
         # If the stacking operation expands the component RVs, we have
@@ -392,9 +399,12 @@ def measurable_index_mixture_query(fgraph, node):
         component_supp_axes = op.supp_axes
         squeeze_axis = None
         if join_axis is not None:
-            value = pt.expand_dims(value, axis=join_axis)
+            value = pt.atleast_Nd(value, n=expr.ndim)
+            batch_ndim = value.ndim - expr.ndim
+            value = pt.expand_dims(value, axis=batch_ndim + join_axis)
             component_supp_axes = tuple(axis + (axis >= join_axis) for axis in op.supp_axes)
-            squeeze_axis = query.result_axes(value.ndim, component_supp_axes).index(join_axis)
+            result_axes = query.result_axes(expr.ndim + 1, component_supp_axes)
+            squeeze_axis = batch_ndim + result_axes.index(join_axis)
 
         logp_val = 0.0
         for i, comp_rv in enumerate(comp_rvs):
@@ -414,8 +424,9 @@ def _mixture_branch_query(query, branch, value, output_supp_axes):
     supp_axes = get_support_axes(branch)
     result = query.with_inferred_result_type(branch, value, supp_axes)
 
+    batch_ndim = max(value.ndim - branch.ndim, 0)
     extra_axes = tuple(
-        i
+        batch_ndim + i
         for i, axis in enumerate(query.result_axes(branch.ndim, supp_axes))
         if axis in output_supp_axes
     )
@@ -440,12 +451,19 @@ def find_measurable_switch_mixture(fgraph, node):
         return None
 
     cond, *branches = node.inputs
-    if len(filter_measurable_variables(branches)) != 2 or check_potential_measurability([cond]):
+    if check_potential_measurability([cond]):
+        return None
+    branches = wrap_deterministic_components(branches)
+    if branches is None:
         return None
 
     # Elemwise has already padded the input ranks to the output rank.
     output_broadcastable = node.outputs[0].type.broadcastable
-    if any(branch.type.broadcastable != output_broadcastable for branch in branches):
+    if any(
+        branch.type.broadcastable != output_broadcastable
+        for branch in branches
+        if not isinstance(branch.owner_op, DiracDelta)
+    ):
         return None
 
     true_axes, false_axes = map(get_support_axes, branches)

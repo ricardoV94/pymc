@@ -175,6 +175,12 @@ def measurable_switch_non_overlapping_query(fgraph, node):
     if not isinstance(expr.owner_op, MeasurableSwitchNonOverlapping):
         return None
 
+    value = pt.atleast_Nd(value, n=expr.ndim)
+    batch_ndim = value.ndim - expr.ndim
+
+    def batch_order(order):
+        return (*range(batch_ndim), *("x" if axis == "x" else batch_ndim + axis for axis in order))
+
     def invert_switch_branch(steps, value):
         valid = pt.ones_like(value, dtype="bool")
         scales = []
@@ -201,7 +207,7 @@ def measurable_switch_non_overlapping_query(fgraph, node):
             if isinstance(op, Elemwise):
                 op = Elemwise(op.scalar_op)
             elif isinstance(op, DimShuffle):
-                op = DimShuffle(input_ndim=inputs[0].ndim, new_order=op.new_order)
+                op = DimShuffle(input_ndim=inputs[0].ndim, new_order=batch_order(op.new_order))
             else:  # SpecifyAssumptions is a value identity.
                 evaluated[node.outputs[0]] = inputs[0]
                 continue
@@ -235,6 +241,7 @@ def measurable_switch_non_overlapping_query(fgraph, node):
 
     # Replace the base only in the predicate evaluated at each inverse.
     # Its occurrences elsewhere in the graph retain their original meaning.
+    order = batch_order(order)
     true_active = pt.neq(
         switch_condition_at_inverse(cond, base, true_value), 0
     ) & true_valid.dimshuffle(order)

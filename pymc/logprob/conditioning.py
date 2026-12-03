@@ -119,8 +119,12 @@ class ConditioningRewriter(EquilibriumGraphRewriter):
         for binding in cls.conditioning_bindings(fgraph):
             var, value = binding.inputs
             if not var.type.is_super(value.type):
-                value = cls.compatible_value(var, value)
-            if value is not None:
+                value = (
+                    cls.compatible_value(var, value)
+                    if isinstance(var, TensorVariable)
+                    else var.type.convert_variable(value)
+                )
+            if value is not None and var.type.is_super(value.type):
                 cls.substitute_conditioned_value(
                     fgraph,
                     var,

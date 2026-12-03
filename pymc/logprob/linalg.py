@@ -92,6 +92,8 @@ def measurable_matmul_query(fgraph, node):
     if not isinstance(op, MeasurableMatMul):
         return None
 
+    y_value = pt.atleast_Nd(y_value, n=expr.ndim)
+    batch_ndim = y_value.ndim - expr.ndim
     left, right = expr.owner.inputs
     if op.right_measurable:
         A, x = left, right
@@ -105,13 +107,15 @@ def measurable_matmul_query(fgraph, node):
     result_type = query.infer_result_type(expr, y_value, op.supp_axes)
     x_logp = LogprobQuery(result_type).with_inferred_result_type(x, x_value, op.input_supp_axes)
     result_axes = query.result_axes(x.ndim, op.input_supp_axes)
-    reduce_axes = tuple(i for i, axis in enumerate(result_axes) if axis in op.supp_axes)
+    reduce_axes = tuple(
+        batch_ndim + i for i, axis in enumerate(result_axes) if axis in op.supp_axes
+    )
     if reduce_axes:
         x_logp = x_logp.sum(axis=reduce_axes)
 
     _, log_abs_det = pt.linalg.slogdet(A)
     log_abs_jac_det = repetitions * log_abs_det
-    batch_supp_axes = tuple(axis for axis in op.supp_axes if axis < x.ndim - 2)
+    batch_supp_axes = tuple(batch_ndim + axis for axis in op.supp_axes if axis < x.ndim - 2)
     if batch_supp_axes:
         log_abs_jac_det = pt.broadcast_to(log_abs_jac_det, y_value.shape[:-2]).sum(
             axis=batch_supp_axes

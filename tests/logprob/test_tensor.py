@@ -104,7 +104,6 @@ def test_measurable_make_vector():
     assert np.isclose(make_vector_logp_eval.sum(), ref_logp_eval_eval)
 
 
-@pytest.mark.xfail(reason="Composite queries with deterministic operands are deferred")
 def test_measurable_make_vector_with_constant_input():
     base1_rv = pt.random.normal(name="base1")
     base2_rv = pt.random.halfnormal(name="base2")
@@ -224,7 +223,6 @@ def test_measurable_join_interdependent(reverse):
     )
 
 
-@pytest.mark.xfail(reason="Composite queries with deterministic operands are deferred")
 def test_measurable_join_with_constant_input():
     base1_rv = pt.random.normal(size=(2,), name="base1")
     base2_rv = pt.random.exponential(size=(3,), name="base2")
@@ -757,7 +755,6 @@ class TestMeasurableCast:
         [(1, 1, 2), (0, -1, 1), (-1, -2, -1)],
         ids=["positive", "zero", "negative"],
     )
-    @pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
     def test_float_to_int(self, value, lower, upper):
         # The cast rounds towards zero, pooling (-1, 1) at zero
         y = pt.cast(pt.random.normal(0.5, 1), "int64")
@@ -769,7 +766,6 @@ class TestMeasurableCast:
         )
 
     @pytest.mark.parametrize("rounding_fn", [pt.trunc, pt.floor, pt.ceil, pt.round])
-    @pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
     def test_rounded_float_to_int(self, rounding_fn):
         # The base variable is already supported on the integers, so the cast only
         # relabels the dtype and must not introduce a second truncation

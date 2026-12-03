@@ -54,7 +54,7 @@ from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.variable import TensorVariable
 
-from pymc.logprob.abstract import MeasurableOp, ValuedRV, _logprob
+from pymc.logprob.abstract import MeasurableOp, MeasureKind, ValuedRV
 from pymc.pytensorf import replace_vars_in_graphs
 
 if typing.TYPE_CHECKING:
@@ -254,6 +254,8 @@ class DiracDelta(MeasurableOp, Op):
     """An `Op` that represents a Dirac-delta distribution."""
 
     __props__ = ("rtol", "atol")
+    supp_axes = ()
+    measure_kind = MeasureKind.DISCRETE
 
     def __init__(self, rtol=1e-5, atol=1e-8):
         self.rtol = rtol
@@ -281,12 +283,22 @@ class DiracDelta(MeasurableOp, Op):
 dirac_delta = DiracDelta()
 
 
-@_logprob.register(DiracDelta)
-def diracdelta_logprob(op, values, *inputs, **kwargs):
-    (values,) = values
-    (const_value,) = inputs
-    values, const_value = pt.broadcast_arrays(values, const_value)
-    return pt.switch(pt.isclose(values, const_value, rtol=op.rtol, atol=op.atol), 0.0, -np.inf)
+def wrap_deterministic_components(
+    components: Sequence[TensorVariable],
+) -> list[TensorVariable] | None:
+    """Wrap deterministic components as point masses when any component is measurable."""
+    measurable = set(filter_measurable_variables(components))
+    if not measurable or check_potential_measurability(
+        component for component in components if component not in measurable
+    ):
+        return None
+
+    return [
+        component
+        if component in measurable
+        else typing.cast(TensorVariable, dirac_delta(component))
+        for component in components
+    ]
 
 
 def find_negated_var(var):

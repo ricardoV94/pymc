@@ -70,7 +70,6 @@ def test_continuous_rv_clip():
     assert np.isclose(logp_fn(0), ref_scipy.logpdf(0))
 
 
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_discrete_rv_clip():
     x_rv = pt.random.poisson(2)
     cens_x_rv = pt.clip(x_rv, 1, 4)
@@ -423,7 +422,6 @@ def test_two_sided_maximum_minimum_censoring(max_of_min):
     np.testing.assert_allclose(logp_fn(1.0), ref_scipy.logpdf(1.0))
 
 
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_discrete_maximum_minimum_censoring():
     x_rv = pt.random.poisson(2)
     lb_cens_x_rv = pt.maximum(x_rv, 1)

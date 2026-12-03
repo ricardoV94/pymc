@@ -226,14 +226,13 @@ def test_warn_rvs_conditional_logp():
         conditional_logp({y_rv: y_vv}, warn_rvs=False)
 
 
-@pytest.mark.xfail(reason="Validation of conflicting queries is deferred")
 def test_multiple_rvs_to_same_value_raises():
     x_rv1 = pt.random.normal(name="x1")
     x_rv2 = pt.random.normal(name="x2")
     x = x_rv1.type()
     x.name = "x"
 
-    msg = "More than one logprob term was assigned to the value var x"
+    msg = "Multiple random variables are bound to the same value variable x"
     with pytest.raises(ValueError, match=msg):
         conditional_logp({x_rv1: x, x_rv2: x})
 
@@ -351,7 +350,6 @@ def test_probability_direct_dispatch(func, scipy_func):
         (icdf, "ppf", 0.7),
     ],
 )
-@pytest.mark.xfail(reason="Query broadcasting to additional batch dimensions is deferred")
 def test_probability_inference(func, scipy_func, test_value):
     if scipy_func == "logccdf":
         # Scipy lognorm doesn't have logccdf
@@ -1017,7 +1015,6 @@ class TestTransformedConditionalLogp:
 
         assert equal_computations([logp_nt], [logp_trans_combined])
 
-    @pytest.mark.xfail(reason="Scan queries with transformed inner outputs are deferred")
     def test_scan_transform(self):
         """Test that Scan valued variables can be transformed"""
 
@@ -1046,28 +1043,15 @@ class TestTransformedConditionalLogp:
         )
         logp_fn = pytensor.function([init_vv, innov_vv], logp, on_unused_input="ignore")
 
-        # Create an unrolled scan graph as reference
-        innov = []
-        prev_innov = init
-        for i in range(4):
-            next_innov = pt.random.beta(prev_innov * 10, (1 - prev_innov) * 10, name="innov[i]")
-            innov.append(next_innov)
-            prev_innov = next_innov
-        innov = pt.stack(innov)
-        innov.name = "innov"
-
-        [_, ref_logp] = transformed_conditional_logp(
-            [init, innov],
-            rvs_to_values={init: init_vv, innov: innov_vv},
-            rvs_to_transforms={init: LogOddsTransform(), innov: LogOddsTransform()},
-        )
-        ref_logp_fn = pytensor.function([init_vv, innov_vv], ref_logp, on_unused_input="ignore")
-
         test_point = {
-            "init": np.array(-0.5),
-            "innov": np.full((4,), -0.5),
+            "init": np.array(-0.5, dtype=init_vv.dtype),
+            "innov": np.full((4,), -0.5, dtype=innov_vv.dtype),
         }
-        np.testing.assert_allclose(logp_fn(**test_point), ref_logp_fn(**test_point))
+        value = special.expit(test_point["innov"].astype("float64"))
+        previous = np.r_[special.expit(test_point["init"].astype("float64")), value[:-1]]
+        expected = stats.beta.logpdf(value, previous * 10, (1 - previous) * 10)
+        expected += np.log(value * (1 - value))
+        np.testing.assert_allclose(logp_fn(**test_point), expected, atol=1e-6)
 
     def test_halfstudent_t_with_frozen_dims(self):
         """Regression test: log_jac_det had mismatched broadcastable dims vs logp when

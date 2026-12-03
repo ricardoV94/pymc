@@ -284,7 +284,6 @@ def test_convert_outer_out_to_in_mit_sot():
         True,
     ],
 )
-@pytest.mark.xfail(reason="Joint queries across multiple Scan outputs are deferred")
 def test_scan_joint_logprob(require_inner_rewrites):
     rng = pytensor.shared(np.random.default_rng())
 
@@ -390,7 +389,6 @@ def test_scan_joint_logprob(require_inner_rewrites):
 
 
 @pytest.mark.parametrize("remove_asserts", (True, False))
-@pytest.mark.xfail(reason="Scan queries that require rewriting inner outputs are deferred")
 def test_mode_is_kept(remove_asserts):
     mode = Mode().including("local_remove_all_assert") if remove_asserts else None
     x = pytensor.scan(
@@ -412,7 +410,6 @@ def test_mode_is_kept(remove_asserts):
             x_logp(x=x_test_val)
 
 
-@pytest.mark.xfail(reason="Scan queries with transformed inner outputs are deferred")
 def test_scan_non_pure_rv_output():
     grw = pytensor.scan(
         fn=lambda xtm1: pt.random.normal() + xtm1,
@@ -433,7 +430,6 @@ def test_scan_non_pure_rv_output():
     )
 
 
-@pytest.mark.xfail(reason="Scan queries that require rewriting inner outputs are deferred")
 def test_scan_over_seqs():
     """Test that logprob inference for scans based on sequences (mapping)."""
     rng = np.random.default_rng(543)
@@ -448,7 +444,7 @@ def test_scan_over_seqs():
         return_updates=False,
     )
 
-    xs_vv = ys.clone()
+    xs_vv = xs.clone()
     ys_vv = ys.clone()
     ys_logp = conditional_logp({xs: xs_vv, ys: ys_vv})[ys_vv]
 
@@ -462,7 +458,6 @@ def test_scan_over_seqs():
     )
 
 
-@pytest.mark.xfail(reason="Scan queries that require rewriting inner outputs are deferred")
 def test_scan_carried_deterministic_state():
     """Test logp of scans with carried states downstream of measured variables.
 
@@ -520,7 +515,6 @@ def test_scan_carried_deterministic_state():
     )
 
 
-@pytest.mark.xfail(reason="Joint queries across multiple Scan outputs are deferred")
 def test_scan_multiple_output_types():
     """Test we can derive the logp for a scan that contains recurring and non-recurring measurable outputs."""
     xs, ys, zs = pytensor.scan(
@@ -569,7 +563,6 @@ def test_scan_multiple_output_types():
     )
 
 
-@pytest.mark.xfail(reason="Scan queries that require rewriting inner outputs are deferred")
 def test_generative_graph_unchanged():
     # Regression test where creating the IR would overwrite the original Scan inner fgraph
 
@@ -597,3 +590,43 @@ def test_generative_graph_unchanged():
 
     after = xs.dprint(file="str")
     assert before == after
+
+
+def test_logp_exp_of_multivariate_scan():
+    initial = pt.vector("initial", shape=(2,))
+    steps = pytensor.scan(
+        lambda previous: pt.random.multivariate_normal(previous, np.eye(2)),
+        outputs_info=[initial],
+        n_steps=4,
+        return_updates=False,
+    )
+    value = pt.matrix("value", shape=(None, 2))
+    terms = logp(pt.exp(steps), value)
+    assert_no_rvs(terms)
+    fn = pytensor.function([initial, value], terms)
+
+    initial_value = np.array([0.0, 0.1], dtype=initial.dtype)
+    log_value = np.arange(8, dtype=value.dtype).reshape((4, 2)) / 10
+    previous = np.vstack([initial_value, log_value[:-1]])
+    expected = (stats.norm.logpdf(log_value, previous) - log_value).sum(axis=-1)
+    np.testing.assert_allclose(fn(initial_value, np.exp(log_value)), expected, rtol=1e-6)
+
+
+def test_logp_scan_with_initial_state():
+    initial = pt.scalar("initial")
+    steps = pytensor.scan(
+        pt.random.normal,
+        outputs_info=[initial],
+        n_steps=4,
+        return_updates=False,
+    )
+    path = steps.owner.inputs[0]
+    value = pt.vector("value")
+    terms = logp(path, value)
+    assert_no_rvs(terms)
+    fn = pytensor.function([initial, value], terms)
+
+    path_value = np.arange(5, dtype=pytensor.config.floatX)
+    expected_steps = stats.norm.logpdf(path_value[1:], path_value[:-1])
+    np.testing.assert_allclose(fn(0, path_value), [0, *expected_steps])
+    assert np.isneginf(fn(1, path_value)[0])

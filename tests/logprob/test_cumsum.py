@@ -75,6 +75,20 @@ def test_normal_cumsum(size, axis):
     np.testing.assert_allclose(actual, expected, rtol=1e-6)
 
 
+def test_cumsum_logp_with_extra_batch_axes():
+    _, increments = pt.random.normal(
+        size=(2, 3), rng=pt.random.shared_rng(seed=None), return_next_rng=True
+    )
+    path = increments.cumsum(axis=1)
+    value = pt.tensor(dtype=path.dtype, shape=(None, 2, 3))
+    result = logp(path, value)
+    assert_no_rvs(result)
+
+    data = np.arange(24, dtype=value.dtype).reshape(4, 2, 3) / 10
+    expected = st.norm.logpdf(data).sum(axis=-1)
+    np.testing.assert_allclose(result.eval({value: data.cumsum(axis=-1)}), expected, rtol=1e-6)
+
+
 @pytest.mark.parametrize(
     "size, axis",
     [

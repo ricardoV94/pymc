@@ -37,6 +37,9 @@
 from collections.abc import Sequence
 from functools import partial
 
+import numpy as np
+import pytensor.tensor as pt
+
 from pytensor.compile.mode import optdb
 from pytensor.graph.basic import AtomicVariable, Variable
 from pytensor.graph.fg import FunctionGraph
@@ -242,6 +245,24 @@ logprob_query_rewrites_db = EquilibriumDB()
 logprob_rewrites_db.register("logprob_queries", logprob_query_rewrites_db, "basic", position=4.5)
 
 
+@node_rewriter([LogprobQuery])
+def dirac_delta_logprob_query(fgraph, node):
+    """Resolve point-mass queries before the final pass removes their wrappers."""
+    expr, value = node.inputs
+    if not isinstance(op := expr.owner_op, DiracDelta):
+        return None
+
+    [point] = expr.owner.inputs
+    value, point = pt.broadcast_arrays(value, point)
+    logp = pt.switch(pt.isclose(value, point, rtol=op.rtol, atol=op.atol), 0.0, -np.inf)
+    if (result_type := node.op.result_type) is not None:
+        logp = result_type.filter_variable(logp.astype(result_type.dtype))
+    return [logp]
+
+
+logprob_query_rewrites_db.register("dirac_delta_logprob_query", dirac_delta_logprob_query, "basic")
+
+
 # Rewrites that materialize queries and remove IR Ops
 final_ir_rewrites_db = LocalGroupDB()
 final_ir_rewrites_db.name = "final_ir_rewrites_db"
@@ -324,10 +345,17 @@ def rewrite_logprob_queries(
     query_nodes = [var.owner for var in queries if isinstance(var.owner_op, AbstractLogprobQuery)]
     # Temporary outputs carry each observation through normalization and inversion.
     outputs = [*queries, *(valued_rv(rv, value) for rv, value in rv_values.items())]
-    cloned_values = {
-        value: value.clone()
-        for value in dict.fromkeys([*rv_values.values(), *(node.inputs[1] for node in query_nodes)])
-    }
+    cloned_values = {}
+    for value in rv_values.values():
+        if value in cloned_values:
+            raise ValueError(
+                f"Multiple random variables are bound to the same value variable {value}"
+            )
+        cloned_values[value] = value.clone()
+    for node in query_nodes:
+        value = node.inputs[1]
+        if value not in cloned_values:
+            cloned_values[value] = value.clone()
     memo = cloned_values.copy()
     inputs = [
         var
