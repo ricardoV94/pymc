@@ -315,7 +315,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             1,
             True,
         ),
-        # Vector mixture components, scalar index that mixes across components
+        # A scalar index takes one draw from each component with the same parameters in every row.
         pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
@@ -335,11 +335,6 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             1,
             True,
-            marks=pytest.mark.xfail(
-                AssertionError,
-                match="Arrays are not almost equal to 6 decimals",  # This is ignored, but that's where it should fail!
-                reason="IfElse Mixture logprob fails when indexing mixes across components",
-            ),
         ),
         # Matrix components, scalar index along first axis
         pytest.param(
@@ -587,7 +582,12 @@ def test_hetero_mixture_categorical(
         return
 
     I_logp_fn = pytensor.function([p_at, i_vv], logp_parts[i_vv])
-    M_logp_fn = pytensor.function([m_vv, i_vv], logp_parts[m_vv])
+    # If the index selects a row before the join axis, all rows have the same logp.
+    M_logp_fn = pytensor.function(
+        [m_vv, i_vv],
+        logp_parts[m_vv],
+        on_unused_input="ignore" if len(extra_indices) < join_axis else "raise",
+    )
 
     assert_no_rvs(I_logp_fn.maker.fgraph.outputs[0])
     assert_no_rvs(M_logp_fn.maker.fgraph.outputs[0])

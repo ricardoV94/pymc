@@ -70,7 +70,6 @@ def test_continuous_rv_clip():
     assert np.isclose(logp_fn(0), ref_scipy.logpdf(0))
 
 
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_discrete_rv_clip():
     x_rv = pt.random.poisson(2)
     cens_x_rv = pt.clip(x_rv, 1, 4)
@@ -225,7 +224,7 @@ def test_fail_base_and_clip_have_values():
         conditional_logp({cens_x_rv: cens_x_vv, x_rv: x_vv})
 
 
-@pytest.mark.xfail(reason="Resolving multiple queries on the same censored RV is deferred")
+@pytest.mark.xfail(reason="Joint logp treats clips of the same draw as independent")
 def test_fail_multiple_clip_single_base():
     """Test failure when multiple clipped_rvs share a single base_rv"""
     base_rv = pt.random.normal(0, 1)
@@ -423,7 +422,6 @@ def test_two_sided_maximum_minimum_censoring(max_of_min):
     np.testing.assert_allclose(logp_fn(1.0), ref_scipy.logpdf(1.0))
 
 
-@pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
 def test_discrete_maximum_minimum_censoring():
     x_rv = pt.random.poisson(2)
     lb_cens_x_rv = pt.maximum(x_rv, 1)

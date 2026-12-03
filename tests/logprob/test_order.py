@@ -287,7 +287,6 @@ class TestMax:
 class TestCategoricalFromArgmax:
     # np.pi, np.e, are used throughout to emphasize they don't matter in the end
 
-    @pytest.mark.xfail(reason="Argmax queries over transformed inputs are deferred")
     def test_exponential(self):
         axis = 1
         size = (2, 3, 4)
@@ -317,7 +316,6 @@ class TestCategoricalFromArgmax:
         with pytest.raises(NotImplementedError):
             logp(invalid_x, x_vv)
 
-    @pytest.mark.xfail(reason="Argmax queries over transformed inputs are deferred")
     def test_weibull(self):
         axis = 1
         size = (2, 3, 4)
@@ -351,7 +349,6 @@ class TestCategoricalFromArgmax:
         with pytest.raises(NotImplementedError):
             logp(invalid_x, x_vv)
 
-    @pytest.mark.xfail(reason="The prototype does not infer the query result dtype")
     def test_gumbel(self):
         axis = -2
         size = (2, 3, 4)
@@ -395,7 +392,6 @@ class TestCategoricalFromArgmax:
         with pytest.raises(NotImplementedError):
             logp(invalid_x, x_vv)
 
-    @pytest.mark.xfail(reason="Argmax queries over transformed inputs are deferred")
     def test_implicit_size(self):
         probs = np.array([[0.1, 0.5], [0.9, 0.5]])
         s = pt.random.exponential(scale=1 / probs)
@@ -407,7 +403,6 @@ class TestCategoricalFromArgmax:
         x_vv_test = [0, 0]
         np.testing.assert_allclose(x_prob.eval({x_vv: x_vv_test}), [0.1, 0.5])
 
-    @pytest.mark.xfail(reason="Argmax queries over transformed inputs are deferred")
     def test_multiple_axes(self):
         probs = np.array([0.1, 0.2, 0.7])
         s = pt.random.exponential(scale=1 / probs, size=(2, 4, 3))
