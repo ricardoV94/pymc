@@ -296,7 +296,13 @@ def rewrite_logprob_queries(
     **kwargs,
 ) -> list[Variable]:
     """Rewrite probability queries and restore their supplied value graphs."""
-    cloned_values = {value: value.clone() for value in rv_values.values()}
+    cloned_values = {}
+    for value in rv_values.values():
+        if value in cloned_values:
+            raise ValueError(
+                f"Multiple random variables are bound to the same value variable {value}"
+            )
+        cloned_values[value] = value.clone()
     memo = cloned_values.copy()
     inputs = [
         var

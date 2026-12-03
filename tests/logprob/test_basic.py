@@ -226,14 +226,13 @@ def test_warn_rvs_conditional_logp():
         conditional_logp({y_rv: y_vv}, warn_rvs=False)
 
 
-@pytest.mark.xfail(reason="Validation of conflicting queries is deferred")
 def test_multiple_rvs_to_same_value_raises():
     x_rv1 = pt.random.normal(name="x1")
     x_rv2 = pt.random.normal(name="x2")
     x = x_rv1.type()
     x.name = "x"
 
-    msg = "More than one logprob term was assigned to the value var x"
+    msg = "Multiple random variables are bound to the same value variable x"
     with pytest.raises(ValueError, match=msg):
         conditional_logp({x_rv1: x, x_rv2: x})
 
