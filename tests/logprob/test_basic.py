@@ -350,7 +350,6 @@ def test_probability_direct_dispatch(func, scipy_func):
         (icdf, "ppf", 0.7),
     ],
 )
-@pytest.mark.xfail(reason="Query broadcasting to additional batch dimensions is deferred")
 def test_probability_inference(func, scipy_func, test_value):
     if scipy_func == "logccdf":
         # Scipy lognorm doesn't have logccdf

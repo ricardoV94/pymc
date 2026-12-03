@@ -501,6 +501,10 @@ def materialize_scan_queries(fgraph, node):
 
         query = clients[0]
         rv, value = query.inputs
+        # The logp Scan reads axis 0 as time and passes the remaining axes to one step.
+        # An extra leading batch axis would be read as time.
+        if value.ndim != rv.ndim:
+            return None
         if out in recurrence:
             buffer, n_initial = recurrence[out]
             try:

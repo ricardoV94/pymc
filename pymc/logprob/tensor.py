@@ -133,11 +133,18 @@ def measurable_stack_query(fgraph, node):
         return None
 
     components = expr.owner.inputs
+    value = pt.atleast_Nd(value, n=expr.ndim)
+    batch_ndim = value.ndim - expr.ndim
     if isinstance(op, MeasurableMakeVector):
-        values = [value[i] for i in range(len(components))]
+        values = [value[..., 0 if value.type.shape[-1] == 1 else i] for i in range(len(components))]
     else:
         sizes = resolve_shapes([component.shape[op.axis] for component in components])
-        values = pt.split(value, sizes, n_splits=len(components), axis=op.axis)
+        axis = batch_ndim + op.axis
+        if value.type.shape[axis] == 1 and op.axis not in op.supp_axes:
+            value = pt.broadcast_to(
+                value, (*value.shape[:axis], pt.add(*sizes), *value.shape[axis + 1 :])
+            )
+        values = pt.split(value, sizes, n_splits=len(components), axis=axis)
 
     query = node.op
     results = [
@@ -145,11 +152,11 @@ def measurable_stack_query(fgraph, node):
         for component, part in zip(components, values, strict=True)
     ]
     if isinstance(op, MeasurableMakeVector):
-        return [pt.stack(results)]
+        return [pt.stack(results, axis=-1)]
 
     result_axes = query.result_axes(expr.ndim, op.supp_axes)
     if op.axis in result_axes:
-        return [pt.concatenate(results, axis=result_axes.index(op.axis))]
+        return [pt.concatenate(results, axis=batch_ndim + result_axes.index(op.axis))]
     return [pt.add(*results)]
 
 
@@ -213,7 +220,14 @@ def measurable_split(fgraph, node):
             return None
         client_queries.extend(queries)
 
-    joined_values = pt.join(op.axis, *(client.inputs[1] for client in client_queries))
+    values = [client.inputs[1] for client in client_queries]
+    batch_ndim = values[0].ndim - expr.ndim
+    # We join the supplied pieces into one value for the original tensor. Every
+    # piece must include the Split output's axes and have the same number of
+    # extra leading batch axes.
+    if batch_ndim < 0 or any(value.ndim != values[0].ndim for value in values):
+        return None
+    joined_values = pt.join(batch_ndim + op.axis, *values)
     joined_query = node.op.with_inferred_result_type(x, joined_values, op.supp_axes)
     result_axes = node.op.result_axes(x.ndim, op.supp_axes)
 
@@ -227,7 +241,7 @@ def measurable_split(fgraph, node):
             joined_query,
             splits_size,
             n_splits=op.len_splits,
-            axis=result_axes.index(op.axis),
+            axis=batch_ndim + result_axes.index(op.axis),
         )
     return {
         client_query.outputs[0]: split_query
@@ -287,11 +301,30 @@ def measurable_dimshuffle_query(fgraph, node):
         case _:
             return None
 
-    value = DimShuffle(input_ndim=expr.ndim, new_order=op.value_order)(value)
+    value = pt.atleast_Nd(value, n=expr.ndim)
+    batch_ndim = value.ndim - expr.ndim
+    batch_axes = tuple(range(batch_ndim))
+    # A query can broadcast across axes inserted by the DimShuffle. Preserve
+    # those evaluations as extra batch axes in the child query.
+    expanded_axes = [
+        i
+        for i, axis in enumerate(op.new_order)
+        if axis == "x" and not value.type.broadcastable[batch_ndim + i]
+    ]
+    expanded_result_axes = {axis: batch_ndim + i for i, axis in enumerate(expanded_axes)}
+    value_order = (
+        *batch_axes,
+        *(batch_ndim + axis for axis in expanded_axes),
+        *("x" if axis == "x" else axis + batch_ndim for axis in op.value_order),
+    )
+    value = value.dimshuffle(value_order)
+    child_batch_ndim = batch_ndim + len(expanded_axes)
     result_axes = node.op.result_axes(base_var.ndim, op.input_supp_axes)
-    result_order = tuple(
-        "x" if axis == "x" else result_axes.index(axis)
-        for axis in op.new_order
+    result_order = batch_axes + tuple(
+        expanded_result_axes.get(i, "x")
+        if axis == "x"
+        else child_batch_ndim + result_axes.index(axis)
+        for i, axis in enumerate(op.new_order)
         if axis == "x" or axis in result_axes
     )
     child_query = node.op.with_inferred_result_type(base_var, value, op.input_supp_axes)
@@ -336,21 +369,30 @@ def measurable_broadcast_query(fgraph, node):
 
     rv, *shape = expr.owner.inputs
     offset = expr.ndim - rv.ndim
-    indices = tuple(0 if axis in op.broadcast_axes else slice(None) for axis in range(expr.ndim))
+    value = pt.atleast_Nd(value, n=expr.ndim)
+    batch_ndim = value.ndim - expr.ndim
+    indices = (slice(None),) * batch_ndim + tuple(
+        0 if axis in op.broadcast_axes else slice(None) for axis in range(expr.ndim)
+    )
     # Keep the original singleton axes when passing values back to the base RV.
     input_broadcast_axes = tuple(axis - offset for axis in op.broadcast_axes if axis >= offset)
-    rv_value = pt.expand_dims(value[indices], axis=input_broadcast_axes)
+    rv_value = pt.expand_dims(
+        value[indices], axis=tuple(batch_ndim + i for i in input_broadcast_axes)
+    )
 
     query = node.op
     input_supp_axes = get_support_axes(rv)
     logp = query.with_inferred_result_type(rv, rv_value, input_supp_axes)
     result_axes = query.result_axes(rv.ndim, input_supp_axes)
-    squeeze_axes = tuple(i for i, axis in enumerate(result_axes) if axis in input_broadcast_axes)
+    squeeze_axes = tuple(
+        batch_ndim + i for i, axis in enumerate(result_axes) if axis in input_broadcast_axes
+    )
     if squeeze_axes:
         logp = pt.squeeze(logp, axis=squeeze_axes)
 
-    valid_value = pt.broadcast_to(rv_value, shape)
-    check = pt.all(pt.eq(value, valid_value), axis=op.supp_axes)
+    restored_value = pt.expand_dims(rv_value, axis=tuple(range(batch_ndim, batch_ndim + offset)))
+    valid_value = pt.broadcast_to(restored_value, (*value.shape[:batch_ndim], *shape))
+    check = pt.all(pt.eq(value, valid_value), axis=tuple(batch_ndim + i for i in op.supp_axes))
     return [pt.switch(check, logp, -np.inf)]
 
 
@@ -638,14 +680,18 @@ def measurable_join_dims_query(fgraph, node):
     [base_var] = expr.owner.inputs
     [base_shape] = get_symbolic_rv_shapes([base_var])
     unjoined_shape = [base_shape[i] for i in op.axis_range]
-    unjoined_value = split_dims(value, shape=unjoined_shape, axis=op.start_axis)
+    value = pt.atleast_Nd(value, n=expr.ndim)
+    batch_ndim = value.ndim - expr.ndim
+    unjoined_value = split_dims(value, shape=unjoined_shape, axis=batch_ndim + op.start_axis)
     result = query.with_inferred_result_type(base_var, unjoined_value, op.input_supp_axes)
 
     result_axes = query.result_axes(base_var.ndim, op.input_supp_axes)
-    joined_axes = tuple(i for i, axis in enumerate(result_axes) if axis in op.axis_range)
+    joined_axes = tuple(
+        batch_ndim + i for i, axis in enumerate(result_axes) if axis in op.axis_range
+    )
     output_axes = query.result_axes(expr.ndim, op.supp_axes)
     if op.start_axis in output_axes:
-        return [join_dims(result, output_axes.index(op.start_axis), len(joined_axes))]
+        return [join_dims(result, batch_ndim + output_axes.index(op.start_axis), len(joined_axes))]
     if joined_axes:
         result = result.sum(axis=joined_axes)
     return [result]
@@ -659,12 +705,14 @@ def measurable_split_dims_query(fgraph, node):
         return None
 
     base_var, shape = expr.owner.inputs
-    joined_value = join_dims(value, start_axis=op.axis, n_axes=op.n_axes)
+    value = pt.atleast_Nd(value, n=expr.ndim)
+    batch_ndim = value.ndim - expr.ndim
+    joined_value = join_dims(value, start_axis=batch_ndim + op.axis, n_axes=op.n_axes)
     query = node.op
     result = query.with_inferred_result_type(base_var, joined_value, op.input_supp_axes)
     result_axes = query.result_axes(base_var.ndim, op.input_supp_axes)
     if op.axis in result_axes:
-        result = split_dims(result, shape=shape, axis=result_axes.index(op.axis))
+        result = split_dims(result, shape=shape, axis=batch_ndim + result_axes.index(op.axis))
     return [result]
 
 

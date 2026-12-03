@@ -381,12 +381,13 @@ class AbstractLogprobQuery(Op):
 
     def infer_result_type(self, expr, value, supp_axes):
         """Infer the tensor type of the query result from the support axes."""
-        axes = self.result_axes(expr.ndim, supp_axes)
-        dims = zip(expr.type.shape, value.type.shape, strict=True)
-        shape = tuple(
-            broadcast_static_dim_lengths(lengths)
-            for axis, lengths in enumerate(dims)
-            if axis in axes
+        expr_shape = expr.type.shape
+        value_shape = value.type.shape
+        n_batch = max(value.ndim - expr.ndim, 0)
+        aligned_shape = (1,) * max(expr.ndim - value.ndim, 0) + value_shape[n_batch:]
+        shape = value_shape[:n_batch] + tuple(
+            broadcast_static_dim_lengths((expr_shape[axis], aligned_shape[axis]))
+            for axis in self.result_axes(expr.ndim, supp_axes)
         )
         dtype = self.result_type.dtype if self.result_type is not None else self.result_dtype(expr)
         return TensorType(dtype, shape=shape)

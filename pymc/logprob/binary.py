@@ -108,7 +108,7 @@ def measurable_comparison_query(fgraph, node):
     if strict_lower_tail and measure_kind not in (MeasureKind.CONTINUOUS, MeasureKind.DISCRETE):
         return None
 
-    operand = pt.broadcast_to(operand, value.shape)
+    operand, value = pt.broadcast_arrays(operand, value)
     result_type = node.op.infer_result_type(expr, value, op.supp_axes)
 
     def child_query(query_type, threshold):

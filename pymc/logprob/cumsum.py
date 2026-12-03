@@ -67,25 +67,33 @@ def measurable_cumsum_query(fgraph, node):
         case _:
             return None
 
-    value_diff = pt.diff(value, axis=op.axis)
+    # Left-padding fills omitted leading axes with singletons. Those axes must
+    # be batch axes so we have the full path and each step's support coordinates.
+    if any(axis < expr.ndim - value.ndim for axis in op.supp_axes):
+        return None
+
+    value = pt.atleast_Nd(value, n=expr.ndim)
+    batch_ndim = value.ndim - expr.ndim
+    axis = op.axis + batch_ndim
+    value_diff = pt.diff(value, axis=axis)
     value_diff = pt.concatenate(
         (
             # Take first element of axis and add a broadcastable dimension so
             # that it can be concatenated with the rest of value_diff
             pt.shape_padaxis(
-                pt.take(value, 0, axis=op.axis),
-                axis=op.axis,
+                pt.take(value, 0, axis=axis),
+                axis=axis,
             ),
             value_diff,
         ),
-        axis=op.axis,
+        axis=axis,
     )
 
     query = node.op
     logp = query.with_inferred_result_type(base_rv, value_diff, op.input_supp_axes)
     result_axes = query.result_axes(base_rv.ndim, op.input_supp_axes)
     if op.axis in result_axes:
-        logp = logp.sum(axis=result_axes.index(op.axis))
+        logp = logp.sum(axis=batch_ndim + result_axes.index(op.axis))
     return [logp]
 
 

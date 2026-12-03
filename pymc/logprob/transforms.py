@@ -460,6 +460,10 @@ def measurable_transform_query(fgraph, node):
     op = expr.owner_op
     if not isinstance(op, MeasurableTransform):
         return None
+    # The inverse needs a full event, and the Jacobian is summed over its support
+    # axes. A lower-rank query can omit leading batch axes.
+    if any(axis < expr.ndim - value.ndim for axis in op.supp_axes):
+        return None
 
     params = list(expr.owner.inputs)
     x = params.pop(op.measurable_input_idx)
@@ -480,8 +484,12 @@ def measurable_transform_query(fgraph, node):
         valid = valid & (value > 0)
 
     if op.supp_axes:
-        log_jac_det = log_jac_det.sum(axis=op.supp_axes)
-        valid = valid.all(axis=op.supp_axes)
+        log_jac_det = pt.atleast_Nd(log_jac_det, n=expr.ndim)
+        valid = pt.atleast_Nd(valid, n=expr.ndim)
+        jacobian_axes = tuple(axis + log_jac_det.ndim - expr.ndim for axis in op.supp_axes)
+        valid_axes = tuple(axis + valid.ndim - expr.ndim for axis in op.supp_axes)
+        log_jac_det = log_jac_det.sum(axis=jacobian_axes)
+        valid = valid.all(axis=valid_axes)
 
     return [pt.switch(valid, logp + log_jac_det, -np.inf)]
 

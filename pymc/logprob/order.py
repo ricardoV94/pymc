@@ -169,9 +169,10 @@ def measurable_max_query(fgraph, node):
 
     [base_rv] = expr.owner.inputs
     [base_shape] = get_symbolic_rv_shapes([base_rv])
-    value = pt.broadcast_to(value, base_shape)
+    batch_ndim = value.ndim
+    value = pt.broadcast_to(pt.shape_padright(value, base_rv.ndim), (*value.shape, *base_shape))
     n = pt.prod(base_shape)
-    first = (0,) * base_rv.ndim
+    first = (slice(None),) * batch_ndim + (0,) * base_rv.ndim
     result_type = node.op.result_type
     cdf_query = LogCDFQuery(result_type)
     logcdf = cdf_query.with_inferred_result_type(base_rv, value, ())[first]
