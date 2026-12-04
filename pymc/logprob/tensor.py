@@ -64,7 +64,11 @@ from pymc.logprob.abstract import (
     get_support_axes,
 )
 from pymc.logprob.censoring import MeasurableRound
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.rewriting import (
+    measurable_ir_rewrites_db,
+    register_logprob_query,
+    register_measurable_ir,
+)
 from pymc.logprob.utils import (
     check_potential_measurability,
     filter_measurable_variables,
@@ -96,6 +100,7 @@ class MeasurableJoin(MeasurableOp, Join):
         self.measure_kind = measure_kind
 
 
+@register_measurable_ir("tensor")
 @node_rewriter([Join, MakeVector])
 def find_measurable_stacks(fgraph, node):
     if isinstance(node.op, MeasurableOp):
@@ -123,6 +128,7 @@ def find_measurable_stacks(fgraph, node):
     ]
 
 
+@register_logprob_query("tensor")
 @node_rewriter([LogprobQuery, LogCDFQuery])
 def measurable_stack_query(fgraph, node):
     expr, value = node.inputs
@@ -170,6 +176,7 @@ class MeasurableSplit(MeasurableOp, Split):
         self.measure_kind = measure_kind
 
 
+@register_measurable_ir("tensor")
 @node_rewriter([Split])
 def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
     if isinstance(node.op, MeasurableOp):
@@ -196,6 +203,7 @@ def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
     )
 
 
+@register_logprob_query("tensor")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_split(fgraph, node):
     expr, _ = node.inputs
@@ -290,6 +298,7 @@ def make_measurable_dimshuffle(
     return measurable_var
 
 
+@register_logprob_query("tensor")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_dimshuffle_query(fgraph, node):
     expr, value = node.inputs
@@ -329,6 +338,11 @@ def measurable_dimshuffle_query(fgraph, node):
     return [child_query.dimshuffle(result_order)]
 
 
+# Register the RV lift before the measurable DimShuffle fallback.
+measurable_ir_rewrites_db.register("dimshuffle_lift", local_dimshuffle_rv_lift, "basic", "tensor")
+
+
+@register_measurable_ir("tensor")
 @node_rewriter([DimShuffle])
 def find_measurable_dimshuffles(fgraph, node) -> list[TensorVariable] | None:
     r"""Find `Dimshuffle`\s for which a `logprob` can be computed."""
@@ -358,6 +372,7 @@ class MeasurableBroadcast(MeasurableOp, Alloc):
         self.measure_kind = measure_kind
 
 
+@register_logprob_query("tensor")
 @node_rewriter([LogprobQuery])
 def measurable_broadcast_query(fgraph, node):
     expr, value = node.inputs
@@ -394,6 +409,7 @@ def measurable_broadcast_query(fgraph, node):
     return [pt.switch(check, logp, -np.inf)]
 
 
+@register_measurable_ir("tensor")
 @node_rewriter([Alloc])
 def find_measurable_broadcast(fgraph, node):
     r"""Find measurable broadcasts ``broadcast_to(rv, shape)``."""
@@ -443,6 +459,7 @@ class MeasurableCast(MeasurableElemwise):
         super().__init__(scalar_op)
 
 
+@register_measurable_ir("tensor")
 @node_rewriter([elemwise_of(Cast)])
 def find_measurable_casts(fgraph, node) -> list[TensorVariable] | None:
     r"""Find measurable casts that do not discretize the base variable."""
@@ -491,6 +508,7 @@ def find_measurable_casts(fgraph, node) -> list[TensorVariable] | None:
     return [cast_op(base_var)]  # type: ignore[list-item]
 
 
+@register_logprob_query("tensor")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_cast_query(fgraph, node):
     expr, value = node.inputs
@@ -538,6 +556,9 @@ class MeasurableSpecifyAssumptions(MeasurableOp, SpecifyAssumptions):
         self.measure_kind = measure_kind
 
 
+# Note: pymc-extras (<0.5) registers an equivalent rewrite under the name
+# "find_measurable_value_identities"; the names must not collide
+@register_measurable_ir("tensor")
 @node_rewriter([ScalarFromTensor, SpecifyAssumptions, DeepCopyOp])
 def find_measurable_identity_ops(fgraph, node) -> list | None:
     r"""Find identity-like operations that leave the value of a measurable variable untouched."""
@@ -563,6 +584,7 @@ def find_measurable_identity_ops(fgraph, node) -> list | None:
     return [new_op(base_var)]
 
 
+@register_logprob_query("tensor")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_identity_query(fgraph, node):
     expr, value = node.inputs
@@ -605,6 +627,7 @@ class MeasurableSplitDims(MeasurableOp, SplitDims):
         self.measure_kind = measure_kind
 
 
+@register_measurable_ir("tensor")
 @node_rewriter([JoinDims, SplitDims])
 def find_measurable_join_split_dims(fgraph, node) -> list[TensorVariable] | None:
     r"""Find `JoinDims` and `SplitDims` for which a `logprob` can be computed."""
@@ -661,6 +684,7 @@ def find_measurable_join_split_dims(fgraph, node) -> list[TensorVariable] | None
     return [measurable_op(base_var, *other_inputs)]
 
 
+@register_logprob_query("tensor")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_join_dims_query(fgraph, node):
     expr, value = node.inputs
@@ -695,6 +719,7 @@ def measurable_join_dims_query(fgraph, node):
     return [result]
 
 
+@register_logprob_query("tensor")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_split_dims_query(fgraph, node):
     expr, value = node.inputs
@@ -712,74 +737,3 @@ def measurable_split_dims_query(fgraph, node):
     if op.axis in result_axes:
         result = split_dims(result, shape=shape, axis=batch_ndim + result_axes.index(op.axis))
     return [result]
-
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_casts", find_measurable_casts, "basic", "tensor"
-)
-logprob_query_rewrites_db.register(
-    "measurable_cast_query", measurable_cast_query, "basic", "tensor"
-)
-
-# Note: pymc-extras (<0.5) registers an equivalent rewrite under the name
-# "find_measurable_value_identities"; the names must not collide
-measurable_ir_rewrites_db.register(
-    "find_measurable_identity_ops", find_measurable_identity_ops, "basic", "tensor"
-)
-logprob_query_rewrites_db.register(
-    "measurable_identity_query", measurable_identity_query, "basic", "tensor"
-)
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_join_split_dims", find_measurable_join_split_dims, "basic", "tensor"
-)
-logprob_query_rewrites_db.register(
-    "measurable_join_dims_query", measurable_join_dims_query, "basic", "tensor"
-)
-logprob_query_rewrites_db.register(
-    "measurable_split_dims_query", measurable_split_dims_query, "basic", "tensor"
-)
-
-
-measurable_ir_rewrites_db.register("dimshuffle_lift", local_dimshuffle_rv_lift, "basic", "tensor")
-
-
-# We register this later than `dimshuffle_lift` so that it is only applied as a fallback
-measurable_ir_rewrites_db.register(
-    "find_measurable_dimshuffles", find_measurable_dimshuffles, "basic", "tensor"
-)
-
-logprob_query_rewrites_db.register(
-    "measurable_dimshuffle_query", measurable_dimshuffle_query, "basic", "tensor"
-)
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_stacks", find_measurable_stacks, "basic", "tensor"
-)
-logprob_query_rewrites_db.register(
-    "measurable_stack_query", measurable_stack_query, "basic", "tensor"
-)
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_splits",
-    find_measurable_splits,
-    "basic",
-    "tensor",
-)
-
-logprob_query_rewrites_db.register(
-    "measurable_split",
-    measurable_split,
-    "basic",
-    "tensor",
-)
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_broadcast",
-    find_measurable_broadcast,
-    "basic",
-    "tensor",
-)
-logprob_query_rewrites_db.register(
-    "measurable_broadcast_query", measurable_broadcast_query, "basic", "tensor"
-)

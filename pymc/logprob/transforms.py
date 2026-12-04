@@ -131,7 +131,7 @@ from pymc.logprob.abstract import (
     logccdf_query,
     logcdf_query,
 )
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.rewriting import register_logprob_query, register_measurable_ir
 from pymc.logprob.utils import (
     CheckParameterValue,
     check_potential_measurability,
@@ -224,6 +224,7 @@ class MeasurableTransform(MeasurableElemwise):
         super().__init__(*args, **kwargs)
 
 
+@register_measurable_ir("transform")
 @node_rewriter([reciprocal])
 def measurable_reciprocal_to_power(fgraph, node):
     """Convert reciprocal of `MeasurableVariable`s to power."""
@@ -234,6 +235,7 @@ def measurable_reciprocal_to_power(fgraph, node):
     return [pt.pow(inp, -1.0)]
 
 
+@register_measurable_ir("transform")
 @node_rewriter([sqr, sqrt])
 def measurable_sqrt_sqr_to_power(fgraph, node):
     """Convert square root or square of `MeasurableVariable`s to power form."""
@@ -249,6 +251,7 @@ def measurable_sqrt_sqr_to_power(fgraph, node):
         return [pt.pow(inp, 1 / 2)]
 
 
+@register_measurable_ir("transform")
 @node_rewriter([true_div])
 def measurable_div_to_product(fgraph, node):
     """Convert divisions involving `MeasurableVariable`s to products."""
@@ -270,6 +273,7 @@ def measurable_div_to_product(fgraph, node):
     return [pt.mul(numerator, pt.reciprocal(denominator))]
 
 
+@register_measurable_ir("transform")
 @node_rewriter([neg])
 def measurable_neg_to_product(fgraph, node):
     """Convert negation of `MeasurableVariable`s to product with `-1`."""
@@ -280,6 +284,7 @@ def measurable_neg_to_product(fgraph, node):
     return [pt.mul(inp, -1)]
 
 
+@register_measurable_ir("transform")
 @node_rewriter([sub])
 def measurable_sub_to_neg(fgraph, node):
     """Convert subtraction involving `MeasurableVariable`s to addition with neg."""
@@ -290,6 +295,7 @@ def measurable_sub_to_neg(fgraph, node):
     return [pt.add(minuend, pt.neg(subtrahend))]
 
 
+@register_measurable_ir("transform")
 @node_rewriter([log1p, softplus, log1mexp, log2, log10])
 def measurable_special_log_to_log(fgraph, node):
     """Convert log1p, log1mexp, softplus, log2, log10 of `MeasurableVariable`s to log form."""
@@ -310,6 +316,7 @@ def measurable_special_log_to_log(fgraph, node):
         return [pt.log(inp) / pt.log(10)]
 
 
+@register_measurable_ir("transform")
 @node_rewriter([expm1, sigmoid, exp2])
 def measurable_special_exp_to_exp(fgraph, node):
     """Convert expm1, sigmoid, and exp2 of `MeasurableVariable`s to xp form."""
@@ -325,6 +332,7 @@ def measurable_special_exp_to_exp(fgraph, node):
         return [1 / (1 + pt.exp(-inp))]
 
 
+@register_measurable_ir("transform", name="measurable_power_expotent_to_exp")
 @node_rewriter([pow])
 def measurable_power_exponent_to_exp(fgraph, node):
     """Convert power(base, rv) of `MeasurableVariable`s to exp(log(base) * rv) form."""
@@ -343,6 +351,7 @@ def measurable_power_exponent_to_exp(fgraph, node):
     return [pt.exp(pt.log(base) * inp_exponent)]
 
 
+@register_measurable_ir("transform")
 @node_rewriter(
     [
         exp,
@@ -454,6 +463,7 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
     return [transform_out]
 
 
+@register_logprob_query("transform")
 @node_rewriter([LogprobQuery])
 def measurable_transform_query(fgraph, node):
     expr, value = node.inputs
@@ -494,6 +504,7 @@ def measurable_transform_query(fgraph, node):
     return [pt.switch(valid, logp + log_jac_det, -np.inf)]
 
 
+@register_logprob_query("transform")
 @node_rewriter([LogCDFQuery, LogCCDFQuery])
 def measurable_transform_logcdf_query(fgraph, node):
     expr, value = node.inputs
@@ -560,6 +571,7 @@ def measurable_transform_logcdf_query(fgraph, node):
     return [result]
 
 
+@register_logprob_query("transform")
 @node_rewriter([ICDFQuery])
 def measurable_transform_icdf_query(fgraph, node):
     expr, value = node.inputs
@@ -596,89 +608,6 @@ def measurable_transform_icdf_query(fgraph, node):
     if isinstance(transform.backward(result, *params), tuple):
         return None
     return [result]
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_reciprocal_to_power",
-    measurable_reciprocal_to_power,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_sqrt_sqr_to_power",
-    measurable_sqrt_sqr_to_power,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_div_to_product",
-    measurable_div_to_product,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_neg_to_product",
-    measurable_neg_to_product,
-    "basic",
-    "transform",
-)
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_sub_to_neg",
-    measurable_sub_to_neg,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_special_log_to_log",
-    measurable_special_log_to_log,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_special_exp_to_exp",
-    measurable_special_exp_to_exp,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_power_expotent_to_exp",
-    measurable_power_exponent_to_exp,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_transforms",
-    find_measurable_transforms,
-    "basic",
-    "transform",
-)
-
-logprob_query_rewrites_db.register(
-    "measurable_transform_query",
-    measurable_transform_query,
-    "basic",
-    "transform",
-)
-
-logprob_query_rewrites_db.register(
-    "measurable_transform_logcdf_query", measurable_transform_logcdf_query, "basic", "transform"
-)
-
-logprob_query_rewrites_db.register(
-    "measurable_transform_icdf_query", measurable_transform_icdf_query, "basic", "transform"
-)
 
 
 class SinhTransform(Transform):

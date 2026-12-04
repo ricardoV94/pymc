@@ -73,8 +73,8 @@ from pymc.logprob.abstract import (
 )
 from pymc.logprob.rewriting import (
     local_lift_DiracDelta,
-    logprob_query_rewrites_db,
-    measurable_ir_rewrites_db,
+    register_logprob_query,
+    register_measurable_ir,
     subtensor_ops,
 )
 from pymc.logprob.utils import (
@@ -262,6 +262,7 @@ def get_stack_mixture_vars(
     return mixture_rvs, join_axis
 
 
+@register_measurable_ir("mixture")
 @node_rewriter(subtensor_ops)
 def find_measurable_index_mixture(fgraph, node):
     r"""Identify mixture sub-graphs and replace them with a place-holder `Op`.
@@ -333,6 +334,7 @@ def find_measurable_index_mixture(fgraph, node):
     return [new_mixture_rv]
 
 
+@register_logprob_query("mixture")
 @node_rewriter([LogprobQuery])
 def measurable_index_mixture_query(fgraph, node):
     expr, value = node.inputs
@@ -445,6 +447,7 @@ class MeasurableSwitchMixture(MeasurableElemwise):
         self.measure_kind = measure_kind
 
 
+@register_measurable_ir("mixture")
 @node_rewriter([switch])
 def find_measurable_switch_mixture(fgraph, node):
     if isinstance(node.op, MeasurableOp):
@@ -489,6 +492,7 @@ class MeasurableIfElse(MeasurableOp, IfElse):
         self.output_measure_kinds = output_measure_kinds
 
 
+@register_measurable_ir("mixture")
 @node_rewriter([IfElse])
 def find_measurable_ifelse_mixture(fgraph, node):
     if isinstance(node.op, MeasurableOp):
@@ -524,6 +528,7 @@ def find_measurable_ifelse_mixture(fgraph, node):
     return op(cond, *branches, return_list=True)
 
 
+@register_logprob_query("mixture")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_conditional_mixture_query(fgraph, node):
     expr, value = node.inputs
@@ -553,20 +558,3 @@ def measurable_conditional_mixture_query(fgraph, node):
     if isinstance(query, LogprobQuery) and (name := expr.name or value.name):
         result.name = f"{name}_logprob"
     return [result]
-
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_index_mixture", find_measurable_index_mixture, "basic", "mixture"
-)
-logprob_query_rewrites_db.register(
-    "measurable_index_mixture_query", measurable_index_mixture_query, "basic", "mixture"
-)
-measurable_ir_rewrites_db.register(
-    "find_measurable_switch_mixture", find_measurable_switch_mixture, "basic", "mixture"
-)
-measurable_ir_rewrites_db.register(
-    "find_measurable_ifelse_mixture", find_measurable_ifelse_mixture, "basic", "mixture"
-)
-logprob_query_rewrites_db.register(
-    "measurable_conditional_mixture_query", measurable_conditional_mixture_query, "basic", "mixture"
-)

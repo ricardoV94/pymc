@@ -67,10 +67,10 @@ from pymc.logprob.abstract import (
 )
 from pymc.logprob.basic import conditional_logp
 from pymc.logprob.rewriting import (
-    final_ir_rewrites_db,
     logprob_rewrites_basic_query,
     logprob_rewrites_db,
-    measurable_ir_rewrites_db,
+    register_final_ir,
+    register_measurable_ir,
 )
 from pymc.logprob.utils import check_potential_measurability, replace_rvs_by_values
 
@@ -402,6 +402,7 @@ def scan_tail_source(rv):
     return None
 
 
+@register_measurable_ir("scan")
 @node_rewriter([Scan])
 def find_measurable_scans(fgraph, node):
     op = node.op
@@ -446,6 +447,7 @@ def find_measurable_scans(fgraph, node):
     return measurable_op.make_node(*node.inputs).outputs
 
 
+@register_measurable_ir("scan")
 @node_rewriter([Subtensor])
 def find_measurable_scan_tails(fgraph, node):
     if isinstance(node.op, MeasurableScanTail):
@@ -463,6 +465,7 @@ def find_measurable_scan_tails(fgraph, node):
     return None
 
 
+@register_final_ir("scan")
 @node_rewriter([LogprobQuery])
 def materialize_scan_queries(fgraph, node):
     expr, _ = node.inputs
@@ -560,12 +563,6 @@ def materialize_scan_queries(fgraph, node):
         replacements[output] = term
     return replacements
 
-
-measurable_ir_rewrites_db.register("find_measurable_scans", find_measurable_scans, "basic", "scan")
-measurable_ir_rewrites_db.register(
-    "find_measurable_scan_tails", find_measurable_scan_tails, "basic", "scan"
-)
-final_ir_rewrites_db.register("materialize_scan_queries", materialize_scan_queries, "basic", "scan")
 
 # Add scan canonicalizations that aren't in the canonicalization DB
 logprob_rewrites_db.register("scan_eqopt1", scan_eqopt1, "basic", "scan")

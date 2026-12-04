@@ -46,10 +46,10 @@ from pymc.logprob.abstract import (
     get_support_axes,
 )
 from pymc.logprob.rewriting import (
-    final_ir_rewrites_db,
-    logprob_query_rewrites_db,
     logprob_rewrites_db,
-    measurable_ir_rewrites_db,
+    register_final_ir,
+    register_logprob_query,
+    register_measurable_ir,
 )
 from pymc.logprob.utils import filter_measurable_variables
 from pymc.util import UNSET
@@ -173,6 +173,7 @@ class MeasurableXTensorFromTensor(MeasurableOp, XTensorFromTensor):
         self.measure_kind = measure_kind
 
 
+@register_measurable_ir("xtensor", name="measurable_xtensor_from_tensor")
 @node_rewriter([XTensorFromTensor])
 def find_measurable_xtensor_from_tensor(fgraph, node) -> list[XTensorVariable] | None:
     if isinstance(node.op, MeasurableXTensorFromTensor):
@@ -204,6 +205,7 @@ def _to_tensor(op: MeasurableXTensorFromTensor, value: XTensorVariable) -> Tenso
     return pt_expand_dims(value.values, axis=missing_axis)
 
 
+@register_logprob_query("xtensor")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_xtensor_from_tensor_query(fgraph, node):
     expr, value = node.inputs
@@ -228,14 +230,6 @@ def measurable_xtensor_from_tensor_query(fgraph, node):
     return [xtensor_from_tensor(child, dims=result_dims)]
 
 
-measurable_ir_rewrites_db.register(
-    "measurable_xtensor_from_tensor", find_measurable_xtensor_from_tensor, "basic", "xtensor"
-)
-logprob_query_rewrites_db.register(
-    "measurable_xtensor_from_tensor_query", measurable_xtensor_from_tensor_query, "basic", "xtensor"
-)
-
-
 class MeasurableTensorFromXTensor(MeasurableOp, TensorFromXTensor):
     """Bridge that lets tensor-level measurable machinery see through the type boundary.
 
@@ -252,6 +246,7 @@ class MeasurableTensorFromXTensor(MeasurableOp, TensorFromXTensor):
         self.measure_kind = measure_kind
 
 
+@register_measurable_ir("xtensor", name="measurable_tensor_from_xtensor")
 @node_rewriter([TensorFromXTensor])
 def find_measurable_tensor_from_xtensor(fgraph, node) -> list[TensorVariable] | None:
     if isinstance(node.op, MeasurableTensorFromXTensor):
@@ -281,6 +276,7 @@ class TensorFromXTensorQueryResult(Op):
         raise NotImplementedError("Query result conversion must be resolved before evaluation")
 
 
+@register_logprob_query("xtensor")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_tensor_from_xtensor_query(fgraph, node):
     expr, value = node.inputs
@@ -295,6 +291,7 @@ def measurable_tensor_from_xtensor_query(fgraph, node):
     return [TensorFromXTensorQueryResult(rv.dims, node.outputs[0].type)(child_query)]
 
 
+@register_final_ir("xtensor")
 @node_rewriter([TensorFromXTensorQueryResult])
 def lower_xtensor_query_result(fgraph, node):
     [term] = node.inputs
@@ -307,17 +304,6 @@ def lower_xtensor_query_result(fgraph, node):
     if isinstance(result_type, TensorType):
         term = result_type.filter_variable(term.astype(result_type.dtype))
     return [term]
-
-
-measurable_ir_rewrites_db.register(
-    "measurable_tensor_from_xtensor", find_measurable_tensor_from_xtensor, "basic", "xtensor"
-)
-logprob_query_rewrites_db.register(
-    "measurable_tensor_from_xtensor_query", measurable_tensor_from_xtensor_query, "basic", "xtensor"
-)
-final_ir_rewrites_db.register(
-    "lower_xtensor_query_result", lower_xtensor_query_result, "basic", "xtensor"
-)
 
 
 def copy_docstring(regular_cls):

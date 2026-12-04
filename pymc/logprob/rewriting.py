@@ -35,6 +35,7 @@
 #   SOFTWARE.
 
 from collections.abc import Sequence
+from functools import partial
 
 import numpy as np
 import pytensor.tensor as pt
@@ -89,10 +90,12 @@ inc_subtensor_ops = (IncSubtensor, AdvancedIncSubtensor)
 subtensor_ops = (AdvancedSubtensor, Subtensor)
 
 
-@node_rewriter([ValuedRV])
-def local_remove_valued_rv(fgraph, node):
-    rv = node.inputs[0]
-    return [rv]
+def _register_logprob_rewrite(db, *tags, name=None):
+    def register(rewrite):
+        db.register(name or rewrite.__name__, rewrite, "basic", *tags)
+        return rewrite
+
+    return register
 
 
 @register_canonicalize
@@ -116,13 +119,6 @@ def local_lift_DiracDelta(fgraph, node):
     new_value_node = node.op.make_node(dd_val, *node.inputs[1:])
     new_node = dd_inp.owner.op.make_node(new_value_node.outputs[0])
     return new_node.outputs
-
-
-@node_rewriter([DiracDelta])
-def remove_DiracDelta(fgraph, node):
-    r"""Remove `DiracDelta`\s."""
-    dd_val = node.inputs[0]
-    return [dd_val]
 
 
 logprob_rewrites_basic_query = RewriteDatabaseQuery(include=["basic"])
@@ -185,6 +181,7 @@ logprob_rewrites_db.register(
 # their inputs to be measurable.
 measurable_ir_rewrites_db = EquilibriumDB()
 measurable_ir_rewrites_db.name = "measurable_ir_rewrites_db"
+register_measurable_ir = partial(_register_logprob_rewrite, measurable_ir_rewrites_db)
 
 logprob_rewrites_db.register(
     "measurable_ir_rewrites",
@@ -218,8 +215,10 @@ logprob_rewrites_db.register(
 
 logprob_query_rewrites_db = EquilibriumDB()
 logprob_rewrites_db.register("logprob_queries", logprob_query_rewrites_db, "basic", position=4.5)
+register_logprob_query = partial(_register_logprob_rewrite, logprob_query_rewrites_db)
 
 
+@register_logprob_query()
 @node_rewriter([LogprobQuery])
 def dirac_delta_logprob_query(fgraph, node):
     """Resolve point-mass queries before the final pass removes their wrappers."""
@@ -235,12 +234,10 @@ def dirac_delta_logprob_query(fgraph, node):
     return [logp]
 
 
-logprob_query_rewrites_db.register("dirac_delta_logprob_query", dirac_delta_logprob_query, "basic")
-
-
 # Rewrites that materialize queries and remove IR Ops
 final_ir_rewrites_db = LocalGroupDB()
 final_ir_rewrites_db.name = "final_ir_rewrites_db"
+register_final_ir = partial(_register_logprob_rewrite, final_ir_rewrites_db)
 logprob_rewrites_db.register(
     "final_ir_rewrites",
     TopoDB(final_ir_rewrites_db, order="in_to_out", ignore_newtrees=True, failure_callback=None),
@@ -250,6 +247,7 @@ logprob_rewrites_db.register(
 )
 
 
+@register_final_ir()
 @node_rewriter([AbstractLogprobQuery])
 def materialize_rv_queries(fgraph, node):
     rv, value = node.inputs
@@ -304,9 +302,19 @@ def materialize_rv_queries(fgraph, node):
     return replacements
 
 
-final_ir_rewrites_db.register("materialize_rv_queries", materialize_rv_queries, "basic")
-final_ir_rewrites_db.register("remove_DiracDelta", remove_DiracDelta, "basic", "cleanup")
-final_ir_rewrites_db.register("local_remove_valued_rv", local_remove_valued_rv, "basic", "cleanup")
+@register_final_ir("cleanup")
+@node_rewriter([DiracDelta])
+def remove_DiracDelta(fgraph, node):
+    r"""Remove `DiracDelta`\s."""
+    dd_val = node.inputs[0]
+    return [dd_val]
+
+
+@register_final_ir("cleanup")
+@node_rewriter([ValuedRV])
+def local_remove_valued_rv(fgraph, node):
+    rv = node.inputs[0]
+    return [rv]
 
 
 def rewrite_logprob_queries(

@@ -63,7 +63,7 @@ from pymc.logprob.abstract import (
     get_measure_kind,
     get_support_axes,
 )
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.rewriting import register_logprob_query, register_measurable_ir
 from pymc.logprob.utils import filter_measurable_variables
 from pymc.math import logdiffexp
 from pymc.pytensorf import constant_fold, get_symbolic_rv_shapes
@@ -87,6 +87,7 @@ class MeasurableMax(MeasurableOp, Max):
         )
 
 
+@register_measurable_ir("order", "max")
 @node_rewriter([Max])
 def find_measurable_max(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     if isinstance(node.op, MeasurableMax):
@@ -151,15 +152,7 @@ def find_measurable_max(fgraph: FunctionGraph, node: Apply) -> list[TensorVariab
     return [max_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_max",
-    find_measurable_max,
-    "basic",
-    "order",
-    "max",
-)
-
-
+@register_logprob_query("order", "max")
 @node_rewriter([LogprobQuery])
 def measurable_max_query(fgraph, node):
     expr, value = node.inputs
@@ -186,11 +179,7 @@ def measurable_max_query(fgraph, node):
     return [result.astype(logcdf.dtype)]
 
 
-logprob_query_rewrites_db.register(
-    "measurable_max_query", measurable_max_query, "basic", "order", "max"
-)
-
-
+@register_measurable_ir("lift_rv_args")
 @node_rewriter([ExponentialRV, GumbelRV, WeibullBetaRV])
 def lift_loc_scale(fgraph, node):
     """Rewrite rv(loc, scale) * s + l as rv(loc * s + l, scale * s), when they admit such parametrization.
@@ -271,6 +260,7 @@ def lift_loc_scale(fgraph, node):
     return {add_mul_node.out: lifted_rv}
 
 
+@register_measurable_ir("order", "argmax")
 @node_rewriter([Argmax])
 def categorical_from_argmax(fgraph, node):
     """Convert closed from argmax/argmin to equivalent categorical."""
@@ -352,14 +342,3 @@ def categorical_from_argmax(fgraph, node):
     probs /= probs.sum(-1, keepdims=True)
     _, categorical_rv = pt.random.categorical(probs, rng=rng, size=None, return_next_rng=True)
     return [categorical_rv]
-
-
-measurable_ir_rewrites_db.register("lift_loc_scale", lift_loc_scale, "basic", "lift_rv_args")
-
-measurable_ir_rewrites_db.register(
-    "categorical_from_argmax",
-    categorical_from_argmax,
-    "basic",
-    "order",
-    "argmax",
-)
