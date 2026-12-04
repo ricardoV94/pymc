@@ -134,10 +134,10 @@ from pymc.logprob.abstract import (
 )
 from pymc.logprob.conditioning import ConditioningRewriter
 from pymc.logprob.rewriting import (
-    algebraic_rewrites_db,
-    inversion_rewrites_db,
-    logprob_query_rewrites_db,
-    measurable_ir_rewrites_db,
+    register_algebraic,
+    register_inversion,
+    register_logprob_query,
+    register_measurable_ir,
 )
 from pymc.logprob.utils import (
     CheckParameterValue,
@@ -182,6 +182,7 @@ class Transform(abc.ABC):
         return f"{self.__class__.__name__}"
 
 
+@register_inversion("transforms")
 @node_rewriter([Elemwise])
 def invert_elemwise(fgraph, node):
     scalar_op = node.op.scalar_op
@@ -276,6 +277,7 @@ class MeasurableTransform(MeasurableElemwise):
         super().__init__(*args, **kwargs)
 
 
+@register_algebraic("transform")
 @node_rewriter([reciprocal])
 def reciprocal_to_power(fgraph, node):
     """Express reciprocal as a power in stochastic expressions."""
@@ -286,6 +288,7 @@ def reciprocal_to_power(fgraph, node):
     return [pt.pow(inp, -1.0)]
 
 
+@register_algebraic("transform")
 @node_rewriter([true_div])
 def div_to_product(fgraph, node):
     """Express division as multiplication by a reciprocal."""
@@ -307,6 +310,7 @@ def div_to_product(fgraph, node):
     return [pt.mul(numerator, pt.reciprocal(denominator))]
 
 
+@register_algebraic("transform")
 @node_rewriter([neg])
 def neg_to_product(fgraph, node):
     """Express negation as multiplication by minus one."""
@@ -317,6 +321,7 @@ def neg_to_product(fgraph, node):
     return [pt.mul(inp, -1)]
 
 
+@register_algebraic("transform")
 @node_rewriter([sub])
 def sub_to_neg(fgraph, node):
     """Express subtraction as addition and negation."""
@@ -327,6 +332,7 @@ def sub_to_neg(fgraph, node):
     return [pt.add(minuend, pt.neg(subtrahend))]
 
 
+@register_algebraic("transform")
 @node_rewriter([log1p, softplus, log1mexp, log2, log10])
 def special_log_to_log(fgraph, node):
     """Convert log1p, log1mexp, softplus, log2, log10 of `MeasurableVariable`s to log form."""
@@ -347,6 +353,7 @@ def special_log_to_log(fgraph, node):
         return [pt.log(inp) / pt.log(pt.constant(10, dtype=node.outputs[0].dtype))]
 
 
+@register_algebraic("transform")
 @node_rewriter([expm1, sigmoid, exp2])
 def special_exp_to_exp(fgraph, node):
     """Lower expm1, sigmoid, and exp2 to elementary operations."""
@@ -362,6 +369,7 @@ def special_exp_to_exp(fgraph, node):
         return [pt.reciprocal(1 + pt.exp(-inp))]
 
 
+@register_measurable_ir("transform")
 @node_rewriter([sqr, sqrt])
 def measurable_sqrt_sqr_to_power(fgraph, node):
     """Convert square root or square of `MeasurableVariable`s to power form."""
@@ -377,6 +385,7 @@ def measurable_sqrt_sqr_to_power(fgraph, node):
         return [pt.pow(inp, 1 / 2)]
 
 
+@register_measurable_ir("transform", name="measurable_power_expotent_to_exp")
 @node_rewriter([pow])
 def measurable_power_exponent_to_exp(fgraph, node):
     """Convert power(base, rv) of `MeasurableVariable`s to exp(log(base) * rv) form."""
@@ -395,6 +404,7 @@ def measurable_power_exponent_to_exp(fgraph, node):
     return [pt.exp(pt.log(base) * inp_exponent)]
 
 
+@register_measurable_ir("transform")
 @node_rewriter(
     [
         exp,
@@ -506,6 +516,7 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
     return [transform_out]
 
 
+@register_logprob_query("transform")
 @node_rewriter([LogprobQuery])
 def measurable_transform_query(fgraph, node):
     expr, value = node.inputs
@@ -546,6 +557,7 @@ def measurable_transform_query(fgraph, node):
     return [pt.switch(valid, logp + log_jac_det, -np.inf)]
 
 
+@register_logprob_query("transform")
 @node_rewriter([LogCDFQuery, LogCCDFQuery])
 def measurable_transform_logcdf_query(fgraph, node):
     expr, value = node.inputs
@@ -612,6 +624,7 @@ def measurable_transform_logcdf_query(fgraph, node):
     return [result]
 
 
+@register_logprob_query("transform")
 @node_rewriter([ICDFQuery])
 def measurable_transform_icdf_query(fgraph, node):
     expr, value = node.inputs
@@ -650,61 +663,22 @@ def measurable_transform_icdf_query(fgraph, node):
     return [result]
 
 
-inversion_rewrites_db.register("invert_elemwise", invert_elemwise, "basic", "transforms")
-
-algebraic_rewrites_db.register("reciprocal_to_power", reciprocal_to_power, "basic", "transform")
-algebraic_rewrites_db.register("div_to_product", div_to_product, "basic", "transform")
-algebraic_rewrites_db.register("neg_to_product", neg_to_product, "basic", "transform")
-algebraic_rewrites_db.register("sub_to_neg", sub_to_neg, "basic", "transform")
-algebraic_rewrites_db.register("special_log_to_log", special_log_to_log, "basic", "transform")
-algebraic_rewrites_db.register("special_exp_to_exp", special_exp_to_exp, "basic", "transform")
-
-measurable_ir_rewrites_db.register(
-    "measurable_sqrt_sqr_to_power",
-    measurable_sqrt_sqr_to_power,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "measurable_power_expotent_to_exp",
-    measurable_power_exponent_to_exp,
-    "basic",
-    "transform",
-)
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_transforms",
-    find_measurable_transforms,
-    "basic",
-    "transform",
-)
-
-logprob_query_rewrites_db.register(
-    "measurable_transform_query",
-    measurable_transform_query,
-    "basic",
-    "transform",
-)
-
-logprob_query_rewrites_db.register(
-    "measurable_transform_logcdf_query", measurable_transform_logcdf_query, "basic", "transform"
-)
-
-logprob_query_rewrites_db.register(
-    "measurable_transform_icdf_query", measurable_transform_icdf_query, "basic", "transform"
-)
-
-
-class SinhTransform(Transform):
-    name = "sinh"
+class _UnaryTransform(Transform):
     ndim_supp = 0
+    forward_op: Callable[[TensorVariable], TensorVariable]
+    backward_op: Callable[[TensorVariable], TensorVariable]
 
     def forward(self, value, *inputs):
-        return pt.sinh(value)
+        return type(self).forward_op(value)
 
     def backward(self, value, *inputs):
-        return pt.arcsinh(value)
+        return type(self).backward_op(value)
+
+
+class SinhTransform(_UnaryTransform):
+    name = "sinh"
+    forward_op = pt.sinh
+    backward_op = pt.arcsinh
 
 
 class CoshTransform(Transform):
@@ -726,125 +700,70 @@ class CoshTransform(Transform):
         )
 
 
-class TanhTransform(Transform):
+class TanhTransform(_UnaryTransform):
     name = "tanh"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.tanh(value)
-
-    def backward(self, value, *inputs):
-        return pt.arctanh(value)
+    forward_op = pt.tanh
+    backward_op = pt.arctanh
 
 
-class ArcsinhTransform(Transform):
+class ArcsinhTransform(_UnaryTransform):
     name = "arcsinh"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arcsinh(value)
-
-    def backward(self, value, *inputs):
-        return pt.sinh(value)
+    forward_op = pt.arcsinh
+    backward_op = pt.sinh
 
 
-class ArccoshTransform(Transform):
+class ArccoshTransform(_UnaryTransform):
     name = "arccosh"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arccosh(value)
-
-    def backward(self, value, *inputs):
-        return pt.cosh(value)
+    forward_op = pt.arccosh
+    backward_op = pt.cosh
 
 
-class ArctanhTransform(Transform):
+class ArctanhTransform(_UnaryTransform):
     name = "arctanh"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arctanh(value)
-
-    def backward(self, value, *inputs):
-        return pt.tanh(value)
+    forward_op = pt.arctanh
+    backward_op = pt.tanh
 
 
-class ArcsinTransform(Transform):
+class ArcsinTransform(_UnaryTransform):
     name = "arcsin"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arcsin(value)
-
-    def backward(self, value, *inputs):
-        return pt.sin(value)
+    forward_op = pt.arcsin
+    backward_op = pt.sin
 
 
-class ArccosTransform(Transform):
+class ArccosTransform(_UnaryTransform):
     name = "arccos"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arccos(value)
-
-    def backward(self, value, *inputs):
-        return pt.cos(value)
+    forward_op = pt.arccos
+    backward_op = pt.cos
 
 
-class ArctanTransform(Transform):
+class ArctanTransform(_UnaryTransform):
     name = "arctan"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arctan(value)
-
-    def backward(self, value, *inputs):
-        return pt.tan(value)
+    forward_op = pt.arctan
+    backward_op = pt.tan
 
 
-class ErfTransform(Transform):
+class ErfTransform(_UnaryTransform):
     name = "erf"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.erf(value)
-
-    def backward(self, value, *inputs):
-        return pt.erfinv(value)
+    forward_op = pt.erf
+    backward_op = pt.erfinv
 
 
-class ErfcTransform(Transform):
+class ErfcTransform(_UnaryTransform):
     name = "erfc"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.erfc(value)
-
-    def backward(self, value, *inputs):
-        return pt.erfcinv(value)
+    forward_op = pt.erfc
+    backward_op = pt.erfcinv
 
 
-class ErfinvTransform(Transform):
+class ErfinvTransform(_UnaryTransform):
     name = "erfinv"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.erfinv(value)
-
-    def backward(self, value, *inputs):
-        return pt.erf(value)
+    forward_op = pt.erfinv
+    backward_op = pt.erf
 
 
-class ErfcinvTransform(Transform):
+class ErfcinvTransform(_UnaryTransform):
     name = "erfcinv"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.erfcinv(value)
-
-    def backward(self, value, *inputs):
-        return pt.erfc(value)
+    forward_op = pt.erfcinv
+    backward_op = pt.erfc
 
 
 class ErfcxTransform(Transform):

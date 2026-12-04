@@ -56,7 +56,7 @@ from pymc.logprob.abstract import (
     get_measure_kind,
     get_support_axes,
 )
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.rewriting import register_logprob_query, register_measurable_ir
 from pymc.logprob.tensor import (
     MeasurableDimShuffle,
     MeasurableSpecifyAssumptions,
@@ -112,6 +112,7 @@ def _switch_branch_chain(branch):
         branch = base
 
 
+@register_measurable_ir("transform")
 @node_rewriter([tensor_switch])
 def find_measurable_switch_non_overlapping(fgraph, node):
     if isinstance(node.op, MeasurableOp):
@@ -169,6 +170,7 @@ def find_measurable_switch_non_overlapping(fgraph, node):
     return [MeasurableSwitchNonOverlapping(kind)(cond, true_branch, false_branch)]
 
 
+@register_logprob_query("transform")
 @node_rewriter([LogprobQuery])
 def measurable_switch_non_overlapping_query(fgraph, node):
     expr, value = node.inputs
@@ -270,17 +272,3 @@ def measurable_switch_non_overlapping_query(fgraph, node):
     return [
         CheckParameterValue("switch branches are invertible and non-overlapping")(result, *checks)
     ]
-
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_switch_non_overlapping",
-    find_measurable_switch_non_overlapping,
-    "basic",
-    "transform",
-)
-logprob_query_rewrites_db.register(
-    "measurable_switch_non_overlapping_query",
-    measurable_switch_non_overlapping_query,
-    "basic",
-    "transform",
-)

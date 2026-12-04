@@ -26,9 +26,9 @@ from pymc.logprob.abstract import (
 )
 from pymc.logprob.conditioning import ConditioningRewriter
 from pymc.logprob.rewriting import (
-    inversion_rewrites_db,
-    logprob_query_rewrites_db,
-    measurable_ir_rewrites_db,
+    register_inversion,
+    register_logprob_query,
+    register_measurable_ir,
 )
 from pymc.logprob.utils import check_potential_measurability, filter_measurable_variables
 
@@ -48,6 +48,7 @@ def inverse_matmul(matrix, value, *, invert_right):
     return pt.linalg.solve(matrix.mT, value.mT).mT
 
 
+@register_inversion("linalg")
 @node_rewriter([_matmul])
 def invert_matmul(fgraph, node):
     [out] = node.outputs
@@ -85,6 +86,7 @@ class MeasurableMatMul(MeasurableBlockwise):
         self.supp_axes = supp_axes
 
 
+@register_logprob_query("linalg")
 @node_rewriter([LogprobQuery])
 def measurable_matmul_query(fgraph, node):
     expr, y_value = node.inputs
@@ -124,6 +126,7 @@ def measurable_matmul_query(fgraph, node):
     return [(x_logp - log_abs_jac_det).astype(result_type.dtype)]
 
 
+@register_measurable_ir("linalg")
 @node_rewriter(tracks=[_matmul])
 def find_measurable_matmul(fgraph, node):
     """Find measurable matrix-matrix multiplication operations."""
@@ -160,15 +163,3 @@ def find_measurable_matmul(fgraph, node):
         **node.op._props_dict(),
     )
     return [measurable_matmul(left, right)]
-
-
-measurable_ir_rewrites_db.register(
-    find_measurable_matmul.__name__,
-    find_measurable_matmul,
-    "basic",
-    "linalg",
-)
-logprob_query_rewrites_db.register(
-    "measurable_matmul_query", measurable_matmul_query, "basic", "linalg"
-)
-inversion_rewrites_db.register("invert_matmul", invert_matmul, "basic", "linalg")

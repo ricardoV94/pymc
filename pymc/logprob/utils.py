@@ -44,7 +44,6 @@ import pytensor
 from pytensor import tensor as pt
 from pytensor.graph import Apply, Op, node_rewriter
 from pytensor.graph.basic import Constant, clone_get_equiv
-from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.traversal import ancestors, graph_inputs, walk
 from pytensor.link.c.type import CType
 from pytensor.raise_op import CheckAndRaise
@@ -54,7 +53,7 @@ from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.variable import TensorVariable
 
-from pymc.logprob.abstract import MeasurableOp, MeasureKind, ValuedRV
+from pymc.logprob.abstract import MeasurableOp, MeasureKind
 from pymc.pytensorf import replace_vars_in_graphs
 
 if typing.TYPE_CHECKING:
@@ -169,22 +168,11 @@ def has_shared_measurable_ancestors(components):
 
 def check_potential_measurability(inputs: Iterable[TensorVariable]) -> bool:
     def expand_fn(var):
-        # Stop at conditioning boundaries and measurable Ops.
-        if var.owner and not isinstance(var.owner.op, MeasurableOp | ValuedRV):
+        if var.owner and not isinstance(var.owner.op, MeasurableOp):
             return var.owner.inputs
-        else:
-            return []
+        return []
 
-    if any(
-        (
-            ancestor_var.owner
-            and isinstance(ancestor_var.owner.op, MeasurableOp)
-            and not isinstance(ancestor_var.owner.op, ValuedRV)
-        )
-        for ancestor_var in walk(inputs, expand=expand_fn, bfs=False)
-    ):
-        return True
-    return False
+    return any(isinstance(var.owner_op, MeasurableOp) for var in walk(inputs, expand_fn, False))
 
 
 class ParameterValueError(ValueError):
@@ -319,23 +307,6 @@ def find_negated_var(var):
             continue
 
     return None
-
-
-def get_related_valued_nodes(fgraph: FunctionGraph, node: Apply) -> list[Apply]:
-    """Get all ValuedVars related to the same RV node.
-
-    Returns
-    -------
-        rv_node
-        valued_nodes
-    """
-    clients = fgraph.clients
-    return [
-        client
-        for out in node.outputs
-        for client, _ in clients[out]
-        if isinstance(client.op, ValuedRV)
-    ]
 
 
 def __getattr__(name):

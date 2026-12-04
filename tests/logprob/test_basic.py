@@ -440,9 +440,7 @@ def test_icdf_discrete():
 
 
 def test_ir_rewrite_does_not_disconnect_valued_rvs():
-    """Check that we don't lose the dependency across RV values do to automatic rewrites.
-
-    See ValuedRV docstrings for more context.
+    """Check that rewrites retain dependencies on conditioned values.
 
     Regression test for https://github.com/pymc-devs/pymc/issues/6917
     """
@@ -462,7 +460,7 @@ def test_ir_rewrite_does_not_disconnect_valued_rvs():
 
 
 @pytest.mark.xfail(reason="Evaluating constrained placeholders inside a custom logp is deferred")
-def test_ir_ops_can_be_evaluated_with_warning():
+def test_custom_logp_can_evaluate_constrained_values():
     _eval_values = [None, None]
 
     def my_logp(value, lam):
@@ -475,11 +473,7 @@ def test_ir_ops_can_be_evaluated_with_warning():
         lam = pm.Exponential("lam")
         pm.CustomDist("y", lam, logp=my_logp, observed=[0, 1, 2])
 
-    with pytest.warns(
-        UserWarning, match="TransformedValue should not be present in the final graph"
-    ):
-        with pytest.warns(UserWarning, match="ValuedVar should not be present in the final graph"):
-            m.logp()
+    m.logp()
 
     assert _eval_values[0].sum() == 3
     assert _eval_values[1] == np.exp(-1.5)

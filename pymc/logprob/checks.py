@@ -50,7 +50,7 @@ from pymc.logprob.abstract import (
     get_measure_kind,
     get_support_axes,
 )
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.rewriting import register_logprob_query, register_measurable_ir
 from pymc.logprob.utils import filter_measurable_variables, replace_rvs_by_values
 
 
@@ -65,6 +65,7 @@ class MeasurableSpecifyShape(MeasurableOp, SpecifyShape):
         self.measure_kind = measure_kind
 
 
+@register_measurable_ir("specify_shape")
 @node_rewriter([SpecifyShape])
 def find_measurable_specify_shapes(fgraph, node) -> list[TensorVariable] | None:
     r"""Find `SpecifyShapeOp`\s for which a `logprob` can be computed."""
@@ -84,14 +85,6 @@ def find_measurable_specify_shapes(fgraph, node) -> list[TensorVariable] | None:
     return [new_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_specify_shapes",
-    find_measurable_specify_shapes,
-    "basic",
-    "specify_shape",
-)
-
-
 class MeasurableCheckAndRaise(MeasurableOp, CheckAndRaise):
     """A placeholder used to specify a log-likelihood for an assert sub-graph."""
 
@@ -103,6 +96,7 @@ class MeasurableCheckAndRaise(MeasurableOp, CheckAndRaise):
         self.measure_kind = measure_kind
 
 
+@register_measurable_ir("assert")
 @node_rewriter([CheckAndRaise])
 def find_measurable_check_and_raise(fgraph, node) -> list[TensorVariable] | None:
     r"""Find `AssertOp`\s for which a `logprob` can be computed."""
@@ -126,14 +120,7 @@ def find_measurable_check_and_raise(fgraph, node) -> list[TensorVariable] | None
     return [new_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_check_and_raise",
-    find_measurable_check_and_raise,
-    "basic",
-    "assert",
-)
-
-
+@register_logprob_query("checks")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_check_query(fgraph, node):
     expr, value = node.inputs
@@ -159,8 +146,3 @@ def measurable_check_query(fgraph, node):
             return None
 
     return [query(base_rv, value)]
-
-
-logprob_query_rewrites_db.register(
-    "measurable_check_query", measurable_check_query, "basic", "checks"
-)

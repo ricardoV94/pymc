@@ -77,7 +77,7 @@ from pymc.logprob.abstract import (
     get_measure_kind,
     get_support_axes,
 )
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.rewriting import register_logprob_query, register_measurable_ir
 from pymc.logprob.utils import (
     CheckParameterValue,
     check_potential_measurability,
@@ -101,6 +101,7 @@ class MeasurableClip(MeasurableElemwise):
         super().__init__(scalar_clip)
 
 
+@register_measurable_ir("censoring")
 @node_rewriter(tracks=[clip])
 def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     # TODO: Canonicalize x[x>ub] = ub -> clip(x, x, ub)
@@ -170,14 +171,7 @@ def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVari
     return [clipped_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_clips",
-    find_measurable_clips,
-    "basic",
-    "censoring",
-)
-
-
+@register_measurable_ir("censoring")
 @node_rewriter(tracks=[maximum, minimum])
 def measurable_max_min_to_clip(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     """Convert one-sided censoring maximum(x, c) and minimum(x, c) to clip form.
@@ -204,14 +198,7 @@ def measurable_max_min_to_clip(fgraph: FunctionGraph, node: Apply) -> list[Tenso
         return [pt.clip(measurable_input, measurable_input, other_input)]
 
 
-measurable_ir_rewrites_db.register(
-    "measurable_max_min_to_clip",
-    measurable_max_min_to_clip,
-    "basic",
-    "censoring",
-)
-
-
+@register_logprob_query("censoring")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_clip_query(fgraph, node):
     expr, value = node.inputs
@@ -273,11 +260,6 @@ def measurable_clip_query(fgraph, node):
     return [result]
 
 
-logprob_query_rewrites_db.register(
-    "measurable_clip_query", measurable_clip_query, "basic", "censoring"
-)
-
-
 class MeasurableRound(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a rounded RV sub-graph."""
 
@@ -286,6 +268,7 @@ class MeasurableRound(MeasurableElemwise):
     supp_axes = ()
 
 
+@register_measurable_ir("censoring")
 @node_rewriter(tracks=[ceil, floor, round_half_to_even, round_half_away_from_zero, trunc])
 def find_measurable_roundings(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     if not filter_measurable_variables(node.inputs):
@@ -318,14 +301,7 @@ def find_measurable_roundings(fgraph: FunctionGraph, node: Apply) -> list[Tensor
     return [rounded_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_roundings",
-    find_measurable_roundings,
-    "basic",
-    "censoring",
-)
-
-
+@register_logprob_query("censoring")
 @node_rewriter([LogprobQuery])
 def measurable_round_query(fgraph, node):
     r"""Logprob of a rounded censored distribution.
@@ -402,8 +378,3 @@ def measurable_round_query(fgraph, node):
     from pymc.math import logdiffexp
 
     return [logdiffexp(logcdf_upper, logcdf_lower)]
-
-
-logprob_query_rewrites_db.register(
-    "measurable_round_query", measurable_round_query, "basic", "censoring"
-)

@@ -16,15 +16,31 @@
 
 from collections.abc import Callable, Iterable
 
-from pytensor.graph import Apply, Variable
-from pytensor.graph.fg import FunctionGraph, Output
+from pytensor.graph import Apply, Op, Variable
+from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import EquilibriumGraphRewriter
 from pytensor.graph.traversal import ancestors, walk
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.random.op import RNGConsumerOp
 
-from pymc.logprob.abstract import MeasurableOp, ValuedRV, valued_rv
+from pymc.logprob.abstract import MeasurableOp
 from pymc.pytensorf import expand_inner_graph
+
+
+class ValuedRV(Op):
+    """Keep an expression and its conditioning value paired during inversion."""
+
+    def make_node(self, rv, value):
+        return Apply(self, [rv, value], [rv.type(name=rv.name)])
+
+    def perform(self, node, inputs, outputs):
+        raise NotImplementedError("Conditioning bindings must be removed before evaluation")
+
+    def infer_shape(self, fgraph, node, input_shapes):
+        return input_shapes[:1]
+
+
+valued_rv = ValuedRV()
 
 
 class ConditioningRewriter(EquilibriumGraphRewriter):
@@ -61,22 +77,14 @@ class ConditioningRewriter(EquilibriumGraphRewriter):
         return var.type.convert_variable(value)
 
     @staticmethod
-    def is_binding_edge(fgraph, edge):
+    def is_binding_edge(edge):
         client, idx = edge
-        return (
-            idx == 0
-            and isinstance(client.op, ValuedRV)
-            and any(
-                isinstance(consumer.op, Output) for consumer, _ in fgraph.clients[client.outputs[0]]
-            )
-        )
+        return idx == 0 and isinstance(client.op, ValuedRV)
 
     @classmethod
     def conditioning_binding(cls, fgraph, var):
         """Find the graph output that pairs a conditioned expression with its value."""
-        bindings = [
-            edge[0] for edge in fgraph.clients.get(var, ()) if cls.is_binding_edge(fgraph, edge)
-        ]
+        bindings = [edge[0] for edge in fgraph.clients.get(var, ()) if cls.is_binding_edge(edge)]
         if not bindings:
             return None
         binding, *aliases = bindings
@@ -102,7 +110,7 @@ class ConditioningRewriter(EquilibriumGraphRewriter):
             if (
                 edge != defining_edge
                 and (is_protected_edge is None or not is_protected_edge(edge))
-                and not cls.is_binding_edge(fgraph, edge)
+                and not cls.is_binding_edge(edge)
             ):
                 client, idx = edge
                 fgraph.change_node_input(client, idx, value, reason=reason, import_missing=True)

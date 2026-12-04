@@ -44,9 +44,9 @@ from pytensor.tensor.extra_ops import CumOp
 from pymc.logprob.abstract import LogprobQuery, MeasurableOp, get_measure_kind, get_support_axes
 from pymc.logprob.conditioning import ConditioningRewriter
 from pymc.logprob.rewriting import (
-    inversion_rewrites_db,
-    logprob_query_rewrites_db,
-    measurable_ir_rewrites_db,
+    register_inversion,
+    register_logprob_query,
+    register_measurable_ir,
 )
 from pymc.logprob.utils import filter_measurable_variables
 
@@ -58,6 +58,7 @@ def inverse_cumsum(value: TensorVariable, axis: int) -> TensorVariable:
     return pt.concatenate([value[tuple(first)], pt.diff(value, axis=axis)], axis=axis)
 
 
+@register_inversion("cumsum")
 @node_rewriter([CumOp])
 def invert_cumsum(fgraph, node):
     value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
@@ -87,6 +88,7 @@ class MeasurableCumsum(MeasurableOp, CumOp):
         self.measure_kind = measure_kind
 
 
+@register_logprob_query("cumsum")
 @node_rewriter([LogprobQuery])
 def measurable_cumsum_query(fgraph, node):
     expr, value = node.inputs
@@ -113,6 +115,7 @@ def measurable_cumsum_query(fgraph, node):
     return [logp]
 
 
+@register_measurable_ir("cumsum")
 @node_rewriter([CumOp])
 def find_measurable_cumsums(fgraph, node) -> list[TensorVariable] | None:
     r"""Find `Cumsums`\s for which a `logprob` can be computed."""
@@ -145,17 +148,3 @@ def find_measurable_cumsums(fgraph, node) -> list[TensorVariable] | None:
     new_rv = new_op.make_node(base_rv).default_output()
 
     return [new_rv]
-
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_cumsums",
-    find_measurable_cumsums,
-    "basic",
-    "cumsum",
-)
-
-logprob_query_rewrites_db.register(
-    "measurable_cumsum_query", measurable_cumsum_query, "basic", "cumsum"
-)
-
-inversion_rewrites_db.register("invert_cumsum", invert_cumsum, "basic", "cumsum")

@@ -32,7 +32,7 @@ from pymc.logprob.abstract import (
     get_measure_kind,
     get_support_axes,
 )
-from pymc.logprob.rewriting import logprob_query_rewrites_db, measurable_ir_rewrites_db
+from pymc.logprob.rewriting import register_logprob_query, register_measurable_ir
 from pymc.logprob.utils import check_potential_measurability, filter_measurable_variables
 
 
@@ -44,6 +44,7 @@ class MeasurableComparison(MeasurableElemwise):
     measure_kind = MeasureKind.DISCRETE
 
 
+@register_measurable_ir("comparison")
 @node_rewriter(tracks=[gt, lt, ge, le])
 def find_measurable_comparisons(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     measurable_inputs = filter_measurable_variables(node.inputs)
@@ -87,14 +88,7 @@ def find_measurable_comparisons(fgraph: FunctionGraph, node: Apply) -> list[Tens
     return [compared_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_comparisons",
-    find_measurable_comparisons,
-    "basic",
-    "comparison",
-)
-
-
+@register_logprob_query("comparison")
 @node_rewriter([LogprobQuery])
 def measurable_comparison_query(fgraph, node):
     expr, value = node.inputs
@@ -127,11 +121,6 @@ def measurable_comparison_query(fgraph, node):
     return [pt.switch(condition, lower_tail, upper_tail)]
 
 
-logprob_query_rewrites_db.register(
-    "measurable_comparison_query", measurable_comparison_query, "basic", "comparison"
-)
-
-
 class MeasurableBitwise(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a bitwise operation RV sub-graph."""
 
@@ -144,6 +133,7 @@ class MeasurableBitwise(MeasurableElemwise):
         self.supp_axes = supp_axes
 
 
+@register_measurable_ir("bitwise")
 @node_rewriter(tracks=[invert])
 def find_measurable_bitwise(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     base_var = cast(TensorVariable, node.inputs[0])
@@ -163,14 +153,7 @@ def find_measurable_bitwise(fgraph: FunctionGraph, node: Apply) -> list[TensorVa
     return [bitwise_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_bitwise",
-    find_measurable_bitwise,
-    "basic",
-    "bitwise",
-)
-
-
+@register_logprob_query("bitwise")
 @node_rewriter([LogprobQuery])
 def measurable_bitwise_query(fgraph, node):
     expr, value = node.inputs
@@ -180,8 +163,3 @@ def measurable_bitwise_query(fgraph, node):
 
     [base_rv] = expr.owner.inputs
     return [node.op.with_inferred_result_type(base_rv, invert(value), op.supp_axes)]
-
-
-logprob_query_rewrites_db.register(
-    "measurable_bitwise_query", measurable_bitwise_query, "basic", "bitwise"
-)

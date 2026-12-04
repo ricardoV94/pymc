@@ -96,8 +96,19 @@ def _warn_rvs_in_inferred_graph(graph: Variable | Sequence[Variable]):
             "These variables are a clone and do not match the original ones on identity.\n"
             "If you are deriving a quantity that depends on model RVs, use `model.replace_rvs_by_values` first. "
             "For example: `logp(model.replace_rvs_by_values([rv])[0], value)`",
-            stacklevel=3,
+            stacklevel=4,
         )
+
+
+def _infer_probability(rv, value, query, distribution_method, warn_rvs, /, **kwargs):
+    try:
+        return distribution_method(rv, value, **kwargs)
+    except NotImplementedError:
+        rv_values = {rv: value} if query is logprob_query else {}
+        [result] = rewrite_logprob_queries([query(rv, value)], rv_values, **kwargs)
+        if warn_rvs:
+            _warn_rvs_in_inferred_graph([result])
+        return result
 
 
 def logp(rv: Variable, value: Variable | TensorLike, warn_rvs=True, **kwargs) -> Variable:
@@ -188,13 +199,7 @@ def logp(rv: Variable, value: Variable | TensorLike, warn_rvs=True, **kwargs) ->
     """
     if not isinstance(value, Variable):
         value = pt.as_tensor_variable(value, dtype=rv.dtype)
-    try:
-        return _logprob_helper(rv, value, **kwargs)
-    except NotImplementedError:
-        [expr] = rewrite_logprob_queries([logprob_query(rv, value)], {rv: value}, **kwargs)
-        if warn_rvs:
-            _warn_rvs_in_inferred_graph([expr])
-        return expr
+    return _infer_probability(rv, value, logprob_query, _logprob_helper, warn_rvs, **kwargs)
 
 
 def logcdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variable:
@@ -284,14 +289,7 @@ def logcdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variabl
     """
     if not isinstance(value, Variable):
         value = pt.as_tensor_variable(value, dtype=rv.dtype)
-    try:
-        return _logcdf_helper(rv, value)
-    except NotImplementedError:
-        # Try to rewrite rv
-        [expr] = rewrite_logprob_queries([logcdf_query(rv, value)], {})
-        if warn_rvs:
-            _warn_rvs_in_inferred_graph([expr])
-        return expr
+    return _infer_probability(rv, value, logcdf_query, _logcdf_helper, warn_rvs)
 
 
 def logccdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variable:
@@ -345,14 +343,7 @@ def logccdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variab
     """
     if not isinstance(value, Variable):
         value = pt.as_tensor_variable(value, dtype=rv.dtype)
-    try:
-        return _logccdf_helper(rv, value)
-    except NotImplementedError:
-        # Try to rewrite rv
-        [expr] = rewrite_logprob_queries([logccdf_query(rv, value)], {})
-        if warn_rvs:
-            _warn_rvs_in_inferred_graph([expr])
-        return expr
+    return _infer_probability(rv, value, logccdf_query, _logccdf_helper, warn_rvs)
 
 
 def icdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variable:
@@ -424,14 +415,7 @@ def icdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variable:
     """
     if not isinstance(value, Variable):
         value = pt.as_tensor_variable(value, dtype="floatX")
-    try:
-        return _icdf_helper(rv, value)
-    except NotImplementedError:
-        # Try to rewrite rv
-        [expr] = rewrite_logprob_queries([icdf_query(rv, value)], {})
-        if warn_rvs:
-            _warn_rvs_in_inferred_graph([expr])
-        return expr
+    return _infer_probability(rv, value, icdf_query, _icdf_helper, warn_rvs)
 
 
 def conditional_logp(
