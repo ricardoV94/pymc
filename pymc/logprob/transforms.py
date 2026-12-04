@@ -546,25 +546,7 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
             transform_args_fn=lambda *inputs: inputs[-1],
         )
     else:
-        transform = {
-            Exp: ExpTransform,
-            Log: LogTransform,
-            Abs: AbsTransform,
-            Sinh: SinhTransform,
-            Cosh: CoshTransform,
-            Tanh: TanhTransform,
-            ArcSin: ArcsinTransform,
-            ArcCos: ArccosTransform,
-            ArcTan: ArctanTransform,
-            ArcSinh: ArcsinhTransform,
-            ArcCosh: ArccoshTransform,
-            ArcTanh: ArctanhTransform,
-            Erf: ErfTransform,
-            Erfc: ErfcTransform,
-            Erfcx: ErfcxTransform,
-            Erfinv: ErfinvTransform,
-            Erfcinv: ErfcinvTransform,
-        }[type(scalar_op)]()
+        transform = _ELEMWISE_TRANSFORMS[type(scalar_op)]()
 
     transform_op = MeasurableTransform(
         scalar_op=scalar_op,
@@ -642,15 +624,22 @@ measurable_ir_rewrites_db.register(
 )
 
 
-class SinhTransform(Transform):
-    name = "sinh"
+class _UnaryTransform(Transform):
     ndim_supp = 0
+    forward_op: Callable[[TensorVariable], TensorVariable]
+    backward_op: Callable[[TensorVariable], TensorVariable]
 
     def forward(self, value, *inputs):
-        return pt.sinh(value)
+        return type(self).forward_op(value)
 
     def backward(self, value, *inputs):
-        return pt.arcsinh(value)
+        return type(self).backward_op(value)
+
+
+class SinhTransform(_UnaryTransform):
+    name = "sinh"
+    forward_op = pt.sinh
+    backward_op = pt.arcsinh
 
 
 class CoshTransform(Transform):
@@ -672,125 +661,70 @@ class CoshTransform(Transform):
         )
 
 
-class TanhTransform(Transform):
+class TanhTransform(_UnaryTransform):
     name = "tanh"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.tanh(value)
-
-    def backward(self, value, *inputs):
-        return pt.arctanh(value)
+    forward_op = pt.tanh
+    backward_op = pt.arctanh
 
 
-class ArcsinhTransform(Transform):
+class ArcsinhTransform(_UnaryTransform):
     name = "arcsinh"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arcsinh(value)
-
-    def backward(self, value, *inputs):
-        return pt.sinh(value)
+    forward_op = pt.arcsinh
+    backward_op = pt.sinh
 
 
-class ArccoshTransform(Transform):
+class ArccoshTransform(_UnaryTransform):
     name = "arccosh"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arccosh(value)
-
-    def backward(self, value, *inputs):
-        return pt.cosh(value)
+    forward_op = pt.arccosh
+    backward_op = pt.cosh
 
 
-class ArctanhTransform(Transform):
+class ArctanhTransform(_UnaryTransform):
     name = "arctanh"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arctanh(value)
-
-    def backward(self, value, *inputs):
-        return pt.tanh(value)
+    forward_op = pt.arctanh
+    backward_op = pt.tanh
 
 
-class ArcsinTransform(Transform):
+class ArcsinTransform(_UnaryTransform):
     name = "arcsin"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arcsin(value)
-
-    def backward(self, value, *inputs):
-        return pt.sin(value)
+    forward_op = pt.arcsin
+    backward_op = pt.sin
 
 
-class ArccosTransform(Transform):
+class ArccosTransform(_UnaryTransform):
     name = "arccos"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arccos(value)
-
-    def backward(self, value, *inputs):
-        return pt.cos(value)
+    forward_op = pt.arccos
+    backward_op = pt.cos
 
 
-class ArctanTransform(Transform):
+class ArctanTransform(_UnaryTransform):
     name = "arctan"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.arctan(value)
-
-    def backward(self, value, *inputs):
-        return pt.tan(value)
+    forward_op = pt.arctan
+    backward_op = pt.tan
 
 
-class ErfTransform(Transform):
+class ErfTransform(_UnaryTransform):
     name = "erf"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.erf(value)
-
-    def backward(self, value, *inputs):
-        return pt.erfinv(value)
+    forward_op = pt.erf
+    backward_op = pt.erfinv
 
 
-class ErfcTransform(Transform):
+class ErfcTransform(_UnaryTransform):
     name = "erfc"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.erfc(value)
-
-    def backward(self, value, *inputs):
-        return pt.erfcinv(value)
+    forward_op = pt.erfc
+    backward_op = pt.erfcinv
 
 
-class ErfinvTransform(Transform):
+class ErfinvTransform(_UnaryTransform):
     name = "erfinv"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.erfinv(value)
-
-    def backward(self, value, *inputs):
-        return pt.erf(value)
+    forward_op = pt.erfinv
+    backward_op = pt.erf
 
 
-class ErfcinvTransform(Transform):
+class ErfcinvTransform(_UnaryTransform):
     name = "erfcinv"
-    ndim_supp = 0
-
-    def forward(self, value, *inputs):
-        return pt.erfcinv(value)
-
-    def backward(self, value, *inputs):
-        return pt.erfc(value)
+    forward_op = pt.erfcinv
+    backward_op = pt.erfc
 
 
 class ErfcxTransform(Transform):
@@ -1148,3 +1082,24 @@ class ChainedTransform(Transform):
             else:
                 det += det_
         return det
+
+
+_ELEMWISE_TRANSFORMS = {
+    Exp: ExpTransform,
+    Log: LogTransform,
+    Abs: AbsTransform,
+    Sinh: SinhTransform,
+    Cosh: CoshTransform,
+    Tanh: TanhTransform,
+    ArcSin: ArcsinTransform,
+    ArcCos: ArccosTransform,
+    ArcTan: ArctanTransform,
+    ArcSinh: ArcsinhTransform,
+    ArcCosh: ArccoshTransform,
+    ArcTanh: ArctanhTransform,
+    Erf: ErfTransform,
+    Erfc: ErfcTransform,
+    Erfcx: ErfcxTransform,
+    Erfinv: ErfinvTransform,
+    Erfcinv: ErfcinvTransform,
+}
