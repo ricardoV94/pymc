@@ -26,7 +26,6 @@ from pytensor.tensor.random.op import RNGConsumerOp
 from pytensor.tensor.random.type import RandomType
 from pytensor.tensor.rewriting.ofg import inline_ofg_node
 from pytensor.tensor.type import TensorType
-from pytensor.tensor.utils import broadcast_static_dim_lengths
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.basic import TensorFromXTensor, XTensorFromTensor, xtensor_from_tensor
 from pytensor.xtensor.random import shared_rng
@@ -218,15 +217,9 @@ def measurable_xtensor_from_tensor_query(fgraph, node):
     query = node.op
     tensor_value = _to_tensor(op, value)
     extra_dims = tuple(dim for dim in value.dims if dim not in op.dims)
-    offset = len(extra_dims)
     axes = query.result_axes(rv.ndim, op.supp_axes)
     result_dims = (*extra_dims, *(op.dims[axis] for axis in axes))
-    result_shape = tensor_value.type.shape[:offset] + tuple(
-        broadcast_static_dim_lengths((rv.type.shape[axis], tensor_value.type.shape[offset + axis]))
-        for axis in axes
-    )
-    dtype = query.result_type.dtype if query.result_type is not None else query.result_dtype(expr)
-    child = type(query)(TensorType(dtype, shape=result_shape))(rv, tensor_value)
+    child = query.with_inferred_result_type(rv, tensor_value, op.supp_axes)
     return [xtensor_from_tensor(child, dims=result_dims)]
 
 
