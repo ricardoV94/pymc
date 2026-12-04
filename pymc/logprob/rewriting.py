@@ -78,7 +78,6 @@ from pymc.logprob.abstract import (
     LogCDFQuery,
     LogprobQuery,
     MeasurableOp,
-    ValuedRV,
     _icdf_helper,
     _logccdf_helper,
     _logcdf_helper,
@@ -308,13 +307,6 @@ def remove_DiracDelta(fgraph, node):
     r"""Remove `DiracDelta`\s."""
     dd_val = node.inputs[0]
     return [dd_val]
-
-
-@register_final_ir("cleanup")
-@node_rewriter([ValuedRV])
-def local_remove_valued_rv(fgraph, node):
-    rv = node.inputs[0]
-    return [rv]
 
 
 def rewrite_logprob_queries(
