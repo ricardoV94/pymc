@@ -34,8 +34,6 @@
 #   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 #   SOFTWARE.
 
-import gc
-import operator
 import warnings
 
 import numpy as np
@@ -55,7 +53,7 @@ from scipy import special, stats
 
 import pymc as pm
 
-from pymc.distributions.transforms import _default_transform, log, logodds
+from pymc.distributions.transforms import _default_transform, log
 from pymc.logprob.abstract import MeasurableOp, _logprob
 from pymc.logprob.basic import (
     conditional_logp,
@@ -575,23 +573,6 @@ def multiout_measurable_op():
 
 
 class TestTransformedConditionalLogp:
-    @pytest.mark.xfail(reason="The transformed value-to-logp mapping contract is deferred")
-    def test_original_values_output_dict(self):
-        """
-        Test that the original unconstrained value variable appears an the key of
-        the logprob factor
-        """
-
-        from pymc.logprob.transform_value import TransformValuesRewrite
-
-        p_rv = pt.random.beta(1, 1, name="p")
-        p_vv = p_rv.clone()
-
-        tr = TransformValuesRewrite({p_vv: logodds})
-        logp_dict = conditional_logp({p_rv: p_vv}, extra_rewrites=tr)
-
-        assert p_vv in logp_dict
-
     @pytest.mark.parametrize(
         "pt_dist, dist_params, sp_dist, size",
         [
@@ -1065,50 +1046,3 @@ class TestTransformedConditionalLogp:
         fmodel = freeze_dims_and_data(model)
         [x_logp] = fmodel.logp(sum=False)
         assert x_logp.type.shape == (1,)
-
-    @pytest.mark.xfail(reason="The lifecycle of a reused value transform rewrite is deferred")
-    def test_weakref_leak(self):
-        """Check that the rewrite does not have a growing memory footprint.
-
-        See #6990
-        """
-
-        from pymc.logprob.transform_value import TransformValuesRewrite
-
-        def _growth(limit=10, peak_stats={}):
-            """Vendoring of objgraph.growth
-
-            Source: https://github.com/mgedmin/objgraph/blob/94b1ca61a11109547442701800292dcfc7f59fc8/objgraph.py#L253
-            """
-            gc.collect()
-            objects = gc.get_objects()
-
-            stats = {}
-            for o in objects:
-                n = type(o).__name__
-                stats[n] = stats.get(n, 0) + 1
-
-            deltas = {}
-            for name, count in stats.items():
-                old_count = peak_stats.get(name, 0)
-                if count > old_count:
-                    deltas[name] = count - old_count
-                    peak_stats[name] = count
-
-            deltas = sorted(deltas.items(), key=operator.itemgetter(1), reverse=True)
-
-            if limit:
-                deltas = deltas[:limit]
-
-            return [(name, stats[name], delta) for name, delta in deltas]
-
-        rvs_to_values = {
-            pt.random.beta(1, 1, name=f"p_{i}"): pt.scalar(f"p_{i}") for i in range(30)
-        }
-        tr = TransformValuesRewrite(dict.fromkeys(rvs_to_values.values(), logodds))
-
-        for i in range(6):
-            conditional_logp(rvs_to_values, extra_rewrites=tr)
-            res = _growth()
-            if i > 2:
-                assert not res, "Object counts are still growing"

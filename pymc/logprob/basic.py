@@ -57,7 +57,7 @@ from pymc.logprob.abstract import (
     logcdf_query,
     logprob_query,
 )
-from pymc.logprob.rewriting import rewrite_logprob_queries
+from pymc.logprob.rewriting import cleanup_ir, rewrite_logprob_queries
 from pymc.logprob.transforms import Transform
 from pymc.pytensorf import expand_inner_graph
 
@@ -583,6 +583,8 @@ def transformed_conditional_logp(
                 logp = logp + log_jac_det
             logps[i] = logp
 
+    # Lower named operations introduced by constrained values and their Jacobians.
+    logps = cleanup_ir(logps)
     rvs_in_logp_expressions = _find_unallowed_rvs_in_graph(logps)
     if rvs_in_logp_expressions:
         raise ValueError(
