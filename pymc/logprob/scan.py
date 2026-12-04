@@ -36,7 +36,6 @@
 
 from collections.abc import Callable, Iterable
 from copy import copy
-from typing import cast
 
 import numpy as np
 import pytensor.tensor as pt
@@ -146,65 +145,27 @@ def convert_outer_out_to_in(
 
         inner_outs_to_new_inner_ins[old_inner_out_var] = new_inner_in_var
 
-        # We want to remove elements from both lists and tuples, because the
-        # members of `ScanArgs` could switch from being `list`s to `tuple`s
-        # soon
-        def remove(x, i):
-            return x[:i] + x[i + 1 :]
-
-        # If we're replacing a [m|s]it-sot, then we need to add a new nit-sot
-        add_nit_sot = False
+        # A recurrent output becomes a non-recurrent output of the logp Scan.
+        add_nit_sot = True
         if inner_out_info.name.endswith("mit_sot"):
-            inner_in_mit_sot_var = cast(
-                tuple[int, ...], tuple(output_scan_args.inner_in_mit_sot[var_idx])
+            new_inner_in_seqs = (*output_scan_args.inner_in_mit_sot.pop(var_idx), new_inner_in_var)
+            del output_scan_args.outer_in_mit_sot[var_idx]
+            mit_sot_in_slices = output_scan_args.mit_sot_in_slices
+            taps = (*mit_sot_in_slices[var_idx], 0)
+            output_scan_args.mit_sot_in_slices = (
+                mit_sot_in_slices[:var_idx] + mit_sot_in_slices[var_idx + 1 :]
             )
-            new_inner_in_seqs = (*inner_in_mit_sot_var, new_inner_in_var)
-            new_inner_in_mit_sot = remove(output_scan_args.inner_in_mit_sot, var_idx)
-            new_outer_in_mit_sot = remove(output_scan_args.outer_in_mit_sot, var_idx)
-            new_inner_in_sit_sot = tuple(output_scan_args.inner_in_sit_sot)
-            new_outer_in_sit_sot = tuple(output_scan_args.outer_in_sit_sot)
-            add_nit_sot = True
         elif inner_out_info.name.endswith("sit_sot"):
-            new_inner_in_seqs = (output_scan_args.inner_in_sit_sot[var_idx], new_inner_in_var)
-            new_inner_in_sit_sot = remove(output_scan_args.inner_in_sit_sot, var_idx)
-            new_outer_in_sit_sot = remove(output_scan_args.outer_in_sit_sot, var_idx)
-            new_inner_in_mit_sot = tuple(output_scan_args.inner_in_mit_sot)
-            new_outer_in_mit_sot = tuple(output_scan_args.outer_in_mit_sot)
-            add_nit_sot = True
+            new_inner_in_seqs = (output_scan_args.inner_in_sit_sot.pop(var_idx), new_inner_in_var)
+            del output_scan_args.outer_in_sit_sot[var_idx]
+            taps = (-1, 0)
         else:
             new_inner_in_seqs = (new_inner_in_var,)
-            new_inner_in_mit_sot = tuple(output_scan_args.inner_in_mit_sot)
-            new_outer_in_mit_sot = tuple(output_scan_args.outer_in_mit_sot)
-            new_inner_in_sit_sot = tuple(output_scan_args.inner_in_sit_sot)
-            new_outer_in_sit_sot = tuple(output_scan_args.outer_in_sit_sot)
-
-        output_scan_args.inner_in_mit_sot = list(new_inner_in_mit_sot)
-        output_scan_args.inner_in_sit_sot = list(new_inner_in_sit_sot)
-        output_scan_args.outer_in_mit_sot = list(new_outer_in_mit_sot)
-        output_scan_args.outer_in_sit_sot = list(new_outer_in_sit_sot)
-
-        if inner_out_info.name.endswith("mit_sot"):
-            mit_sot_var_taps = cast(
-                tuple[int, ...], tuple(output_scan_args.mit_sot_in_slices[var_idx])
-            )
-            taps = (*mit_sot_var_taps, 0)
-            new_mit_sot_in_slices = remove(output_scan_args.mit_sot_in_slices, var_idx)
-        elif inner_out_info.name.endswith("sit_sot"):
-            taps = (-1, 0)
-            new_mit_sot_in_slices = tuple(output_scan_args.mit_sot_in_slices)
-        else:
             taps = (0,)
-            new_mit_sot_in_slices = tuple(output_scan_args.mit_sot_in_slices)
-
-        output_scan_args.mit_sot_in_slices = list(new_mit_sot_in_slices)
+            add_nit_sot = False
 
         taps, new_inner_in_seqs = zip(*sorted(zip(taps, new_inner_in_seqs), key=lambda x: x[0]))
-
-        new_inner_in_seqs = tuple(output_scan_args.inner_in_seqs) + tuple(
-            reversed(new_inner_in_seqs)
-        )
-
-        output_scan_args.inner_in_seqs = list(new_inner_in_seqs)
+        output_scan_args.inner_in_seqs.extend(reversed(new_inner_in_seqs))
 
         slice_seqs = zip(-np.asarray(taps), [n if n < 0 else None for n in reversed(taps)])
 
@@ -216,19 +177,10 @@ def convert_outer_out_to_in(
         n_steps = pt.min([pt.shape(n)[0] for n in var_slices])
 
         output_scan_args.n_steps = n_steps
-
-        new_outer_in_seqs = tuple(output_scan_args.outer_in_seqs) + tuple(
-            v[:n_steps] for v in var_slices
-        )
-
-        output_scan_args.outer_in_seqs = list(new_outer_in_seqs)
+        output_scan_args.outer_in_seqs.extend(v[:n_steps] for v in var_slices)
 
         if add_nit_sot:
-            new_outer_in_nit_sot = (*output_scan_args.outer_in_nit_sot, n_steps)
-        else:
-            new_outer_in_nit_sot = tuple(output_scan_args.outer_in_nit_sot)
-
-        output_scan_args.outer_in_nit_sot = list(new_outer_in_nit_sot)
+            output_scan_args.outer_in_nit_sot.append(n_steps)
 
     # Now, we can add new inner-outputs for the custom calculations.
     # We don't need to create corresponding outer-outputs, because `Scan` will
@@ -236,10 +188,7 @@ def convert_outer_out_to_in(
     # outer-inputs and inner-graph spec., which we should have in
     # `output_scan_args`.
     remapped_io_to_ii = inner_outs_to_new_inner_ins
-    new_inner_out_nit_sot = tuple(output_scan_args.inner_out_nit_sot) + tuple(
-        inner_out_fn(remapped_io_to_ii)
-    )
-    output_scan_args.inner_out_nit_sot = list(new_inner_out_nit_sot)
+    output_scan_args.inner_out_nit_sot.extend(inner_out_fn(remapped_io_to_ii))
 
     # Finally, we need to replace any lingering references to the new
     # internal variables that could be in the recurrent states needed
@@ -294,12 +243,12 @@ def construct_scan(scan_args: ScanArgs, **kwargs) -> tuple[list[TensorVariable],
     return node.outputs, updates
 
 
-def get_initval_from_scan_tap_input(inp) -> TensorVariable:
+def get_initval_from_scan_tap_input(inp, n_initial) -> TensorVariable:
     """Get initval from the buffer allocated to tap (recurring) inputs.
 
     Raises ValueError, if input does not correspond to expected graph.
     """
-    if not isinstance(inp.owner.op, IncSubtensor) and inp.owner.op.set_instead_of_inc:
+    if not isinstance(inp.owner_op, IncSubtensor) or not inp.owner_op.set_instead_of_inc:
         raise ValueError
 
     idx_list = inp.owner.op.idx_list
@@ -316,10 +265,27 @@ def get_initval_from_scan_tap_input(inp) -> TensorVariable:
         raise ValueError
 
     empty, initval, _ = inp.owner.inputs
-    if not isinstance(empty.owner.op, AllocEmpty):
+    if not isinstance(empty.owner_op, AllocEmpty):
         raise ValueError
 
+    # Canonicalization can replace a broadcastable initial tensor with a scalar.
+    if initval.ndim != inp.ndim or (initval.type.shape[0] == 1 and n_initial != 1):
+        initval = pt.broadcast_to(initval, (n_initial, *empty.owner.inputs[1:]))
     return initval
+
+
+def scan_recurrence(node):
+    """Map each recurring sequence to its history buffer and number of initial steps."""
+    op = node.op
+    return {
+        out: (buffer, -min(taps))
+        for out, buffer, taps in zip(
+            op.outer_mitsot_outs(node.outputs) + op.outer_sitsot_outs(node.outputs),
+            op.outer_mitsot(node.inputs) + op.outer_sitsot(node.inputs),
+            op.info.mit_sot_in_slices + op.info.sit_sot_in_slices,
+            strict=True,
+        )
+    }
 
 
 @_logprob.register(MeasurableScan)
@@ -334,16 +300,13 @@ def logprob_scan(op, values, *inputs, name=None, **kwargs):
     # input tensor that contains the initial state and the empty buffer for the output
     values = list(values)
     var_indices, outer_rvs, inner_rvs = zip(*rv_outer_outs)
-    for inp, out in zip(
-        scan_args.outer_in_sit_sot + scan_args.outer_in_mit_sot,
-        scan_args.outer_out_sit_sot + scan_args.outer_out_mit_sot,
-    ):
+    for out, (inp, n_initial) in scan_recurrence(new_node).items():
         if out not in outer_rvs:
             continue
 
         # Tap inputs should be a SetSubtensor(empty()[:start], initial_value)
         # We will replace it by Join(axis=0, initial_value, value)
-        initval = get_initval_from_scan_tap_input(inp)
+        initval = get_initval_from_scan_tap_input(inp, n_initial)
         idx = outer_rvs.index(out)
         values[idx] = pt.join(0, initval, values[idx])
 
