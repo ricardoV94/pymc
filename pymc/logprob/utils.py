@@ -45,7 +45,7 @@ from pytensor import tensor as pt
 from pytensor.graph import Apply, Op, node_rewriter
 from pytensor.graph.basic import Constant, clone_get_equiv
 from pytensor.graph.fg import FunctionGraph
-from pytensor.graph.traversal import graph_inputs, walk
+from pytensor.graph.traversal import ancestors, graph_inputs, walk
 from pytensor.link.c.type import CType
 from pytensor.raise_op import CheckAndRaise
 from pytensor.scalar.basic import Mul
@@ -153,6 +153,18 @@ def filter_measurable_variables(inputs):
     return [
         inp for inp in inputs if (inp.owner is not None and isinstance(inp.owner.op, MeasurableOp))
     ]
+
+
+def has_shared_measurable_ancestors(components):
+    """Check whether multiple components depend on the same measurable tensor."""
+    seen = set()
+    for component in components:
+        for var in ancestors([component]):
+            if isinstance(var, TensorVariable) and isinstance(var.owner_op, MeasurableOp):
+                if var in seen:
+                    return True
+                seen.add(var)
+    return False
 
 
 def check_potential_measurability(inputs: Iterable[TensorVariable]) -> bool:
@@ -277,6 +289,24 @@ def diracdelta_logprob(op, values, *inputs, **kwargs):
     (const_value,) = inputs
     values, const_value = pt.broadcast_arrays(values, const_value)
     return pt.switch(pt.isclose(values, const_value, rtol=op.rtol, atol=op.atol), 0.0, -np.inf)
+
+
+def wrap_deterministic_components(
+    components: Sequence[TensorVariable],
+) -> list[TensorVariable] | None:
+    """Wrap deterministic components as point masses when any component is measurable."""
+    measurable = set(filter_measurable_variables(components))
+    if not measurable or check_potential_measurability(
+        component for component in components if component not in measurable
+    ):
+        return None
+
+    return [
+        component
+        if component in measurable
+        else typing.cast(TensorVariable, dirac_delta(component))
+        for component in components
+    ]
 
 
 def find_negated_var(var):
