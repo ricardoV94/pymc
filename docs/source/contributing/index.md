@@ -116,5 +116,6 @@ release_checklist
 :maxdepth: 1
 :caption: In depth explanations
 
+logprob
 versioning_schemes_explanation
 :::
