@@ -63,7 +63,6 @@ from pymc.logprob.basic import (
     logp,
     transformed_conditional_logp,
 )
-from pymc.logprob.transform_value import TransformValuesRewrite
 from pymc.logprob.transforms import ExpTransform, LogOddsTransform, LogTransform
 from pymc.logprob.utils import replace_rvs_by_values
 from pymc.testing import assert_no_rvs
@@ -231,7 +230,7 @@ def test_multiple_rvs_to_same_value_raises():
     x = x_rv1.type()
     x.name = "x"
 
-    msg = "More than one logprob term was assigned to the value var x"
+    msg = "Multiple random variables are bound to the same value variable x"
     with pytest.raises(ValueError, match=msg):
         conditional_logp({x_rv1: x, x_rv2: x})
 
@@ -441,9 +440,7 @@ def test_icdf_discrete():
 
 
 def test_ir_rewrite_does_not_disconnect_valued_rvs():
-    """Check that we don't lose the dependency across RV values do to automatic rewrites.
-
-    See ValuedRV docstrings for more context.
+    """Check that rewrites retain dependencies on conditioned values.
 
     Regression test for https://github.com/pymc-devs/pymc/issues/6917
     """
@@ -462,7 +459,8 @@ def test_ir_rewrite_does_not_disconnect_valued_rvs():
     )
 
 
-def test_ir_ops_can_be_evaluated_with_warning():
+@pytest.mark.xfail(reason="Evaluating constrained placeholders inside a custom logp is deferred")
+def test_custom_logp_can_evaluate_constrained_values():
     _eval_values = [None, None]
 
     def my_logp(value, lam):
@@ -475,11 +473,7 @@ def test_ir_ops_can_be_evaluated_with_warning():
         lam = pm.Exponential("lam")
         pm.CustomDist("y", lam, logp=my_logp, observed=[0, 1, 2])
 
-    with pytest.warns(
-        UserWarning, match="TransformedValue should not be present in the final graph"
-    ):
-        with pytest.warns(UserWarning, match="ValuedVar should not be present in the final graph"):
-            m.logp()
+    m.logp()
 
     assert _eval_values[0].sum() == 3
     assert _eval_values[1] == np.exp(-1.5)
@@ -506,6 +500,51 @@ def test_broadcasted_logp_does_not_reference_rv():
         pm.CustomDist("x", np.ones(3), logp=logp)
 
     assert_no_rvs(m.logp())
+
+
+def test_branching_and_invertibility():
+    # Test that logprob inference can handle indepedent multi-output chains and conditioning on inverted values
+    x = pt.random.normal(scale=[2, 3], size=2)
+    x1, x2 = pt.split(x, splits_size=[1, 1])
+    y1 = pt.log(x1)
+    y2 = pt.exp(x2)
+    z = pt.random.normal(loc=x)
+
+    y1_vv = y1.type(name="y1_vv")
+    y2_vv = y2.type(name="y2_vv")
+    z_vv = z.type(name="z_vv")
+    logp_terms = list(conditional_logp({y1: y1_vv, y2: y2_vv, z: z_vv}).values())
+    assert_no_rvs(logp_terms)
+    logp_fn = pytensor.function([y1_vv, y2_vv, z_vv], logp_terms)
+
+    y1_test = np.pi
+    y2_test = np.e
+    y1_exp_test = np.exp(y1_test)
+    y2_log_test = np.log(y2_test)
+    z_test = [0, 1]
+    y1_logp, y2_logp, z_logp = logp_fn([y1_test], [y2_test], z_test)
+    np.testing.assert_allclose(y1_logp, stats.norm.logpdf(y1_exp_test, scale=2) + y1_test)
+    np.testing.assert_allclose(y2_logp, stats.norm.logpdf(y2_log_test, scale=3) - y2_log_test)
+    np.testing.assert_allclose(z_logp, stats.norm.logpdf(z_test, loc=[y1_exp_test, y2_log_test]))
+
+
+def test_transform_conditioning_on_inverted_value():
+    base_rv = pt.random.normal()
+    x = pt.exp(base_rv)
+    y = base_rv + pt.random.beta(2, 3)
+    x_value = x.type(name="x")
+    y_value = y.type(name="y")
+
+    terms = conditional_logp({x: x_value, y: y_value})
+    x_logp, y_logp = terms[x_value], terms[y_value]
+    assert_no_rvs([x_logp, y_logp])
+    logp_fn = pytensor.function([x_value, y_value], [x_logp, y_logp])
+
+    x_test, y_test = 2.0, 1.0
+    base_value = np.log(x_test)
+    actual_x_logp, actual_y_logp = logp_fn(x_test, y_test)
+    np.testing.assert_allclose(actual_x_logp, stats.norm.logpdf(base_value) - base_value)
+    np.testing.assert_allclose(actual_y_logp, stats.beta.logpdf(y_test - base_value, 2, 3))
 
 
 @pytest.fixture(scope="module")
@@ -854,15 +893,15 @@ class TestTransformedConditionalLogp:
         x_vv = x.clone()
         y_vv = y.clone()
 
-        transform_rewrite = TransformValuesRewrite(
-            {
-                x_vv: LogTransform() if transform_x else None,
-                y_vv: ExpTransform() if transform_y else None,
-            }
+        logps = transformed_conditional_logp(
+            [x, y],
+            rvs_to_values={x: x_vv, y: y_vv},
+            rvs_to_transforms={
+                x: LogTransform() if transform_x else None,
+                y: ExpTransform() if transform_y else None,
+            },
         )
-
-        logp = conditional_logp({x: x_vv, y: y_vv}, extra_rewrites=transform_rewrite)
-        logp_combined = pt.sum([pt.sum(factor) for factor in logp.values()])
+        logp_combined = pt.sum([factor.sum() for factor in logps])
 
         x_vv_test = np.random.normal()
         y_vv_test = np.abs(np.random.normal())

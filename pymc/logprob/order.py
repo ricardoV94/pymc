@@ -55,29 +55,42 @@ from pytensor.tensor.variable import TensorVariable
 
 from pymc.distributions.continuous import WeibullBetaRV
 from pymc.logprob.abstract import (
+    LogCDFQuery,
+    LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
-    _logcdf_helper,
-    _logprob,
-    _logprob_helper,
+    MeasureKind,
+    get_measure_kind,
+    get_support_axes,
 )
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.rewriting import query_rewriter, register_logprob_query, register_measurable_ir
 from pymc.logprob.utils import filter_measurable_variables
 from pymc.math import logdiffexp
-from pymc.pytensorf import constant_fold
+from pymc.pytensorf import constant_fold, get_symbolic_rv_shapes
 
 
 class MeasurableMax(MeasurableOp, Max):
-    """A placeholder used to specify a log-likelihood for a max sub-graph."""
+    """Maximum of i.i.d. scalar draws over all axes."""
+
+    __props__ = (*Max.__props__, "measure_kind")
+    supp_axes = ()
+
+    def __init__(self, axis, initial=False, *, measure_kind):
+        super().__init__(axis, initial=initial)
+        self.measure_kind = measure_kind
+
+    def clone(self, **kwargs):
+        return type(self)(
+            axis=kwargs.get("axis", self.axis),
+            initial=kwargs.get("initial", self.initial),
+            measure_kind=self.measure_kind,
+        )
 
 
-class MeasurableMaxDiscrete(MeasurableOp, Max):
-    """A placeholder used to specify a log-likelihood for sub-graphs of maxima of discrete variables."""
-
-
+@register_measurable_ir("order", "max")
 @node_rewriter([Max])
 def find_measurable_max(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
-    if isinstance(node.op, MeasurableMax | MeasurableMaxDiscrete):
+    if isinstance(node.op, MeasurableMax):
         return None
 
     [base_var] = node.inputs
@@ -86,6 +99,13 @@ def find_measurable_max(fgraph: FunctionGraph, node: Apply) -> list[TensorVariab
         return None
 
     if not filter_measurable_variables(node.inputs):
+        return None
+
+    measure_kind = get_measure_kind(base_var)
+    if get_support_axes(base_var) != () or measure_kind not in (
+        MeasureKind.CONTINUOUS,
+        MeasureKind.DISCRETE,
+    ):
         return None
 
     # We allow Max of RandomVariables or Elemwise of univariate RandomVariables
@@ -98,6 +118,12 @@ def find_measurable_max(fgraph: FunctionGraph, node: Apply) -> list[TensorVariab
         if len(latent_base_vars) != 1:
             return None
         [latent_base_var] = latent_base_vars
+        if latent_base_var.type.broadcastable != base_var.type.broadcastable or any(
+            not all(var.type.broadcastable)
+            for var in base_var.owner.inputs
+            if var is not latent_base_var
+        ):
+            return None
     else:
         latent_base_var = base_var
 
@@ -121,57 +147,34 @@ def find_measurable_max(fgraph: FunctionGraph, node: Apply) -> list[TensorVariab
         if axis != tuple(range(base_var.ndim)):
             return None
 
-    # distinguish measurable discrete and continuous (because logprob is different)
-    measurable_max_class = (
-        MeasurableMaxDiscrete if latent_base_var.type.dtype.startswith("int") else MeasurableMax
-    )
-    max_rv = cast(TensorVariable, measurable_max_class(axis)(base_var))
+    measurable_op = MeasurableMax(axis, initial=node.op.initial, measure_kind=measure_kind)
+    max_rv = cast(TensorVariable, measurable_op(base_var))
     return [max_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_max",
-    find_measurable_max,
-    "basic",
-    "order",
-    "max",
-)
+@register_logprob_query("order", "max")
+@query_rewriter(MeasurableMax, LogprobQuery)
+def measurable_max_query(query, expr, value):
+    op, base_rv = expr.owner_op_and_inputs
+    [base_shape] = get_symbolic_rv_shapes([base_rv])
+    batch_ndim = value.ndim
+    value = pt.broadcast_to(pt.shape_padright(value, base_rv.ndim), (*value.shape, *base_shape))
+    n = pt.prod(base_shape)
+    first = (slice(None),) * batch_ndim + (0,) * base_rv.ndim
+    result_type = query.result_type
+    cdf_query = LogCDFQuery(result_type)
+    logcdf = cdf_query.with_inferred_result_type(base_rv, value, ())[first]
+
+    if op.measure_kind is MeasureKind.DISCRETE:
+        logcdf_prev = cdf_query.with_inferred_result_type(base_rv, value - 1, ())[first]
+        result = logdiffexp(n * logcdf, n * logcdf_prev)
+    else:
+        logprob = query.with_inferred_result_type(base_rv, value, ())[first]
+        result = (n - 1) * logcdf + logprob + pt.log(n)
+    return result.astype(logcdf.dtype)
 
 
-@_logprob.register(MeasurableMax)
-def max_logprob(op, values, base_rv, **kwargs):
-    r"""Compute the log-likelihood graph for the `Max` operation."""
-    (value,) = values
-
-    base_rv_shape = constant_fold(tuple(base_rv.shape), raise_not_constant=False)
-    bcast_value = pt.broadcast_to(value, base_rv_shape)
-    logprob = _logprob_helper(base_rv, bcast_value)[0]
-    logcdf = _logcdf_helper(base_rv, bcast_value)[0]
-
-    n = pt.prod(base_rv_shape)
-    return (n - 1) * logcdf + logprob + pt.math.log(n)
-
-
-@_logprob.register(MeasurableMaxDiscrete)
-def max_logprob_discrete(op, values, base_rv, **kwargs):
-    r"""Compute the log-likelihood graph for the `Max` operation.
-
-    The formula that we use here is :
-    .. math::
-        \ln(P_{(n)}(x)) = \ln(F(x)^n - F(x-1)^n)
-    where $P_{(n)}(x)$ represents the p.m.f of the maximum statistic and $F(x)$ represents the c.d.f of the i.i.d. variables.
-    """
-    (value,) = values
-
-    base_rv_shape = constant_fold(tuple(base_rv.shape), raise_not_constant=False)
-    bcast_value = pt.broadcast_to(value, base_rv_shape)
-    logcdf = _logcdf_helper(base_rv, bcast_value)[0]
-    logcdf_prev = _logcdf_helper(base_rv, bcast_value - 1)[0]
-
-    n = pt.prod(base_rv_shape)
-    return logdiffexp(n * logcdf, n * logcdf_prev)
-
-
+@register_measurable_ir("lift_rv_args")
 @node_rewriter([ExponentialRV, GumbelRV, WeibullBetaRV])
 def lift_loc_scale(fgraph, node):
     """Rewrite rv(loc, scale) * s + l as rv(loc * s + l, scale * s), when they admit such parametrization.
@@ -252,6 +255,7 @@ def lift_loc_scale(fgraph, node):
     return {add_mul_node.out: lifted_rv}
 
 
+@register_measurable_ir("order", "argmax")
 @node_rewriter([Argmax])
 def categorical_from_argmax(fgraph, node):
     """Convert closed from argmax/argmin to equivalent categorical."""
@@ -333,14 +337,3 @@ def categorical_from_argmax(fgraph, node):
     probs /= probs.sum(-1, keepdims=True)
     _, categorical_rv = pt.random.categorical(probs, rng=rng, size=None, return_next_rng=True)
     return [categorical_rv]
-
-
-measurable_ir_rewrites_db.register("lift_loc_scale", lift_loc_scale, "basic", "lift_rv_args")
-
-measurable_ir_rewrites_db.register(
-    "categorical_from_argmax",
-    categorical_from_argmax,
-    "basic",
-    "order",
-    "argmax",
-)

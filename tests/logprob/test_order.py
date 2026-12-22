@@ -148,6 +148,7 @@ class TestMax:
         x_max_value = pt.scalar("x_max_value")
         x_max_logprob = logp(x_max, x_max_value)
 
+        assert x_max_logprob.ndim == 0
         assert_no_rvs(x_max_logprob)
 
         test_value = value

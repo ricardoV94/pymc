@@ -43,7 +43,7 @@ import scipy.stats as st
 from pymc import draw, logp
 from pymc.logprob.abstract import MeasurableOp
 from pymc.logprob.basic import conditional_logp
-from pymc.logprob.rewriting import construct_ir_fgraph
+from pymc.logprob.rewriting import rewrite_logprob_queries
 from pymc.testing import assert_no_rvs
 
 
@@ -120,8 +120,8 @@ def test_nested_scalar_mixtures():
     assert np.isclose(logp_fn(0, 0, 1, 50), st.norm.logpdf(150) + np.log(0.5) * 3)
 
 
-@pytest.mark.xfail(reason="This is not currently enforced")
 @pytest.mark.parametrize("nested", (False, True))
+@pytest.mark.xfail(reason="Reverting unvalued measurable rewrites is not yet enforced")
 def test_unvalued_ir_reversion(nested):
     """Make sure that un-valued IR rewrites are reverted."""
     x_rv = pt.random.normal()
@@ -135,7 +135,7 @@ def test_unvalued_ir_reversion(nested):
     # measurable IR.
     rv_values = {z_rv: z_vv}
 
-    z_fgraph = construct_ir_fgraph(rv_values)
+    z_fgraph = rewrite_logprob_queries(rv_values)
 
     # assert len(z_fgraph.preserve_rv_mappings.measurable_conversions) == 1
     assert (
@@ -261,4 +261,23 @@ def test_affine_join_interdependent(reverse):
                 y2_vv: ys_vv_test[2:3],
             }
         ),
+    )
+
+
+def test_exp_of_interdependent_join_logp():
+    a = pt.exp(pt.random.normal(size=1))
+    b = a + pt.random.beta(3, 1, size=1)
+    rv = pt.exp(pt.join(0, b, a))
+    value = rv.type()
+    logps = logp(rv, value)
+    assert_no_rvs(logps)
+
+    a_value, b_value = 1.2, 1.4
+    np.testing.assert_allclose(
+        logps.eval({value: np.exp(np.array([b_value, a_value], dtype=value.dtype))}),
+        [
+            st.beta.logpdf(b_value - a_value, 3, 1) - b_value,
+            st.norm.logpdf(np.log(a_value)) - np.log(a_value) - a_value,
+        ],
+        rtol=1e-5,
     )

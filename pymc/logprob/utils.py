@@ -44,7 +44,6 @@ import pytensor
 from pytensor import tensor as pt
 from pytensor.graph import Apply, Op, node_rewriter
 from pytensor.graph.basic import Constant, clone_get_equiv
-from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.traversal import ancestors, graph_inputs, walk
 from pytensor.link.c.type import CType
 from pytensor.raise_op import CheckAndRaise
@@ -54,7 +53,7 @@ from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.variable import TensorVariable
 
-from pymc.logprob.abstract import MeasurableOp, MeasureKind, ValuedRV, _logprob
+from pymc.logprob.abstract import MeasurableOp, MeasureKind
 from pymc.pytensorf import replace_vars_in_graphs
 
 if typing.TYPE_CHECKING:
@@ -169,22 +168,11 @@ def has_shared_measurable_ancestors(components):
 
 def check_potential_measurability(inputs: Iterable[TensorVariable]) -> bool:
     def expand_fn(var):
-        # expand_fn does not go beyond valued_rvs or any MeasurableOp variables
-        if var.owner and not isinstance(var.owner.op, MeasurableOp | ValuedRV):
+        if var.owner and not isinstance(var.owner.op, MeasurableOp):
             return var.owner.inputs
-        else:
-            return []
+        return []
 
-    if any(
-        (
-            ancestor_var.owner
-            and isinstance(ancestor_var.owner.op, MeasurableOp)
-            and not isinstance(ancestor_var.owner.op, ValuedRV)
-        )
-        for ancestor_var in walk(inputs, expand=expand_fn, bfs=False)
-    ):
-        return True
-    return False
+    return any(isinstance(var.owner_op, MeasurableOp) for var in walk(inputs, expand_fn, False))
 
 
 class ParameterValueError(ValueError):
@@ -283,14 +271,6 @@ class DiracDelta(MeasurableOp, Op):
 dirac_delta = DiracDelta()
 
 
-@_logprob.register(DiracDelta)
-def diracdelta_logprob(op, values, *inputs, **kwargs):
-    (values,) = values
-    (const_value,) = inputs
-    values, const_value = pt.broadcast_arrays(values, const_value)
-    return pt.switch(pt.isclose(values, const_value, rtol=op.rtol, atol=op.atol), 0.0, -np.inf)
-
-
 def wrap_deterministic_components(
     components: Sequence[TensorVariable],
 ) -> list[TensorVariable] | None:
@@ -327,23 +307,6 @@ def find_negated_var(var):
             continue
 
     return None
-
-
-def get_related_valued_nodes(fgraph: FunctionGraph, node: Apply) -> list[Apply]:
-    """Get all ValuedVars related to the same RV node.
-
-    Returns
-    -------
-        rv_node
-        valued_nodes
-    """
-    clients = fgraph.clients
-    return [
-        client
-        for out in node.outputs
-        for client, _ in clients[out]
-        if isinstance(client.op, ValuedRV)
-    ]
 
 
 def __getattr__(name):

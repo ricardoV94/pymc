@@ -37,11 +37,10 @@ from pymc.distributions.shape_utils import _change_dist_size, change_dist_size, 
 from pymc.distributions.transforms import _default_transform
 from pymc.distributions.truncated import Truncated
 from pymc.logprob.abstract import (
-    MeasureKind,
     _logcdf,
     _logcdf_helper,
     _logprob,
-    get_measure_kind,
+    get_combined_measure_kind,
 )
 from pymc.logprob.basic import logp
 from pymc.logprob.transforms import IntervalTransform
@@ -142,16 +141,11 @@ class _BaseMixtureRV(SymbolicRandomVariable):
             comps_s = ",".join(f"({s})" for _ in components)
             extended_signature = f"[rng],(w),{comps_s}->[rng],({s})"
 
-        kinds = {get_measure_kind(component) for component in components}
-        measure_kind = None
-        if None not in kinds:
-            measure_kind = kinds.pop() if len(kinds) == 1 else MeasureKind.MIXED
-
         return cls(
             inputs=[mix_indexes_rng, weights, *components],
             outputs=[mix_indexes_rng_next, mix_out],
             extended_signature=extended_signature,
-            measure_kind=measure_kind,
+            measure_kind=get_combined_measure_kind(components),
         )(mix_indexes_rng, weights, *components)
 
     @classmethod

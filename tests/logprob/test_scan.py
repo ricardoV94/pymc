@@ -444,7 +444,7 @@ def test_scan_over_seqs():
         return_updates=False,
     )
 
-    xs_vv = ys.clone()
+    xs_vv = xs.clone()
     ys_vv = ys.clone()
     ys_logp = conditional_logp({xs: xs_vv, ys: ys_vv})[ys_vv]
 
@@ -590,3 +590,43 @@ def test_generative_graph_unchanged():
 
     after = xs.dprint(file="str")
     assert before == after
+
+
+def test_logp_exp_of_multivariate_scan():
+    initial = pt.vector("initial", shape=(2,))
+    steps = pytensor.scan(
+        lambda previous: pt.random.multivariate_normal(previous, np.eye(2)),
+        outputs_info=[initial],
+        n_steps=4,
+        return_updates=False,
+    )
+    value = pt.matrix("value", shape=(None, 2))
+    terms = logp(pt.exp(steps), value)
+    assert_no_rvs(terms)
+    fn = pytensor.function([initial, value], terms)
+
+    initial_value = np.array([0.0, 0.1], dtype=initial.dtype)
+    log_value = np.arange(8, dtype=value.dtype).reshape((4, 2)) / 10
+    previous = np.vstack([initial_value, log_value[:-1]])
+    expected = (stats.norm.logpdf(log_value, previous) - log_value).sum(axis=-1)
+    np.testing.assert_allclose(fn(initial_value, np.exp(log_value)), expected, rtol=1e-6)
+
+
+def test_logp_scan_with_initial_state():
+    initial = pt.scalar("initial")
+    steps = pytensor.scan(
+        pt.random.normal,
+        outputs_info=[initial],
+        n_steps=4,
+        return_updates=False,
+    )
+    path = steps.owner.inputs[0]
+    value = pt.vector("value")
+    terms = logp(path, value)
+    assert_no_rvs(terms)
+    fn = pytensor.function([initial, value], terms)
+
+    path_value = np.arange(5, dtype=pytensor.config.floatX)
+    expected_steps = stats.norm.logpdf(path_value[1:], path_value[:-1])
+    np.testing.assert_allclose(fn(0, path_value), [0, *expected_steps])
+    assert np.isneginf(fn(1, path_value)[0])

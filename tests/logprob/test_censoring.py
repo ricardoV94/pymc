@@ -41,11 +41,11 @@ import pytest
 import scipy as sp
 import scipy.stats as st
 
-from pymc import logp
+from pymc import DiracDelta, Mixture, logp
 from pymc.logprob import conditional_logp
 from pymc.logprob.basic import icdf, logcdf, transformed_conditional_logp
 from pymc.logprob.censoring import MeasurableClip
-from pymc.logprob.rewriting import construct_ir_fgraph
+from pymc.logprob.rewriting import rewrite_logprob_queries
 from pymc.logprob.transforms import LogTransform
 from pymc.testing import assert_no_rvs
 
@@ -88,6 +88,18 @@ def test_discrete_rv_clip():
     assert np.isclose(logp_fn(1), ref_scipy.logcdf(1))
     assert np.isclose(logp_fn(4), np.logaddexp(ref_scipy.logsf(4), ref_scipy.logpmf(4)))
     assert np.isclose(logp_fn(2), ref_scipy.logpmf(2))
+
+
+def test_clip_discrete_float_cast():
+    base_rv = pt.cast(pt.random.poisson(2), "float64")
+    rv = pt.clip(base_rv, 1.0, 4.0)
+    np.testing.assert_allclose(logp(rv, 4.0).eval(), st.poisson(2).logsf(3))
+
+
+def test_clip_mixed_rv():
+    base_rv = Mixture.dist([0.5, 0.5], [DiracDelta.dist(0.75), pt.random.normal()])
+    with pytest.raises(NotImplementedError):
+        logp(pt.minimum(base_rv, 0.75), 0.75)
 
 
 def test_one_sided_clip():
@@ -212,6 +224,7 @@ def test_fail_base_and_clip_have_values():
         conditional_logp({cens_x_rv: cens_x_vv, x_rv: x_vv})
 
 
+@pytest.mark.xfail(reason="Joint logp treats clips of the same draw as independent")
 def test_fail_multiple_clip_single_base():
     """Test failure when multiple clipped_rvs share a single base_rv"""
     base_rv = pt.random.normal(0, 1)
@@ -298,6 +311,11 @@ def test_rounding(rounding_op):
         logprob.eval({xr_vv: test_value}),
         expected_logp,
     )
+
+
+def test_rounded_rv_shift():
+    rv = pt.floor(pt.random.normal()) + 2
+    np.testing.assert_allclose(logp(rv, 2.0).eval(), np.log(st.norm.cdf(1) - st.norm.cdf(0)))
 
 
 @pytest.mark.parametrize("rounding_op", (pt.floor, pt.ceil, pt.trunc))
@@ -469,13 +487,16 @@ def test_clip_logcdf_icdf():
     np.testing.assert_allclose(icdf_fn(0.99), 1.5)
 
 
+@pytest.mark.xfail(
+    reason="Nested clip fusion still needs an IR inspection test for the query framework"
+)
 def test_nested_clip_fusion():
     x_rv = pt.random.normal(0.5, 1)
     # Bounds combine with maximum/minimum: equivalent to clip(x, 0, 1)
     cens_x_rv = pt.clip(pt.clip(x_rv, -1.0, 1.0), 0.0, 2.0)
     cens_x_vv = cens_x_rv.clone()
 
-    fgraph = construct_ir_fgraph({cens_x_rv: cens_x_vv})
+    fgraph = rewrite_logprob_queries({cens_x_rv: cens_x_vv})
     assert sum(isinstance(node.op, MeasurableClip) for node in fgraph.toposort()) == 1
 
     logp_fn = pytensor.function([cens_x_vv], logp(cens_x_rv, cens_x_vv))

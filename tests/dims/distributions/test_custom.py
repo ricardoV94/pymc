@@ -21,7 +21,9 @@ from scipy import stats
 import pymc.distributions as regular_distributions
 
 from pymc import draw as pm_draw
+from pymc import logccdf
 from pymc.dims import Censored, CustomDist, Normal
+from pymc.logprob.abstract import MeasureKind
 from pymc.model.core import Model
 from tests.dims.utils import assert_equivalent_logp_graph, assert_equivalent_random_graph
 
@@ -95,6 +97,15 @@ def test_logp_override(dist):
     )
 
 
+def test_logccdf_of_custom_dist_as_tensor():
+    rv = CustomDist.dist(
+        0, 1, dist=normal_dist, logp=normal_logp, logcdf=normal_logcdf, dim_lengths={"city": 3}
+    ).values
+    value = rv.type()
+    point = np.array([-1.0, 0.0, 1.0], dtype=value.dtype)
+    np.testing.assert_allclose(logccdf(rv, value).eval({value: point}), stats.norm.logsf(point))
+
+
 def test_logp_only_initial_point():
     mu = as_xtensor([1, 2, 3], dims=("city",))
     with Model(coords={"city": range(3), "obs": range(2)}) as model:
@@ -141,7 +152,15 @@ def test_censored_compound_custom_dist():
 def test_censored_custom_dist():
     """Censoring dispatches the xtensor logp/logcdf overrides after expanding dims."""
     with Model(coords={"city": range(5)}) as model:
-        base = CustomDist.dist(0, 1, dist=normal_dist, logp=normal_logp, logcdf=normal_logcdf)
+        base = CustomDist.dist(
+            0,
+            1,
+            dist=normal_dist,
+            logp=normal_logp,
+            logcdf=normal_logcdf,
+            core_dims=(),
+            measure_kind=MeasureKind.CONTINUOUS,
+        )
         y = Censored("y", base, lower=-1, upper=1, dims="city")
 
     draws = pm_draw(y, draws=3, random_seed=1)

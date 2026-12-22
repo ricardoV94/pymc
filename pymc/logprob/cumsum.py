@@ -41,9 +41,14 @@ from pytensor.graph.rewriting.basic import node_rewriter
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.extra_ops import CumOp
 
-from pymc.logprob.abstract import MeasurableOp, _logprob, _logprob_helper
+from pymc.logprob.abstract import LogprobQuery, MeasurableOp, get_measure_kind, get_support_axes
 from pymc.logprob.conditioning import ConditioningRewriter
-from pymc.logprob.rewriting import measurable_ir_rewrites_db, register_inversion
+from pymc.logprob.rewriting import (
+    query_rewriter,
+    register_inversion,
+    register_logprob_query,
+    register_measurable_ir,
+)
 from pymc.logprob.utils import filter_measurable_variables
 
 
@@ -75,31 +80,37 @@ def invert_cumsum(fgraph, node):
 class MeasurableCumsum(MeasurableOp, CumOp):
     """A placeholder used to specify a log-likelihood for a cumsum sub-graph."""
 
+    __props__ = (*CumOp.__props__, "input_supp_axes", "supp_axes", "measure_kind")
 
-@_logprob.register(MeasurableCumsum)
-def logprob_cumsum(op, values, base_rv, **kwargs):
-    """Compute the log-likelihood graph for a `Cumsum`."""
-    (value,) = values
-
-    value_diff = pt.diff(value, axis=op.axis)
-    value_diff = pt.concatenate(
-        (
-            # Take first element of axis and add a broadcastable dimension so
-            # that it can be concatenated with the rest of value_diff
-            pt.shape_padaxis(
-                pt.take(value, 0, axis=op.axis),
-                axis=op.axis,
-            ),
-            value_diff,
-        ),
-        axis=op.axis,
-    )
-
-    cumsum_logp = _logprob_helper(base_rv, value_diff)
-
-    return cumsum_logp
+    def __init__(self, axis, *, input_supp_axes, supp_axes, measure_kind):
+        super().__init__(axis, mode="add")
+        self.input_supp_axes = input_supp_axes
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
 
 
+@register_logprob_query("cumsum")
+@query_rewriter(MeasurableCumsum, LogprobQuery)
+def measurable_cumsum_query(query, expr, value):
+    op, base_rv = expr.owner_op_and_inputs
+
+    # Left-padding fills omitted leading axes with singletons. Those axes must
+    # be batch axes so we have the full path and each step's support coordinates.
+    if any(axis < expr.ndim - value.ndim for axis in op.supp_axes):
+        return None
+
+    value = pt.atleast_Nd(value, n=expr.ndim)
+    batch_ndim = value.ndim - expr.ndim
+    value_diff = inverse_cumsum(value, op.axis + batch_ndim)
+
+    logp = query.with_inferred_result_type(base_rv, value_diff, op.input_supp_axes)
+    result_axes = query.result_axes(base_rv.ndim, op.input_supp_axes)
+    if op.axis in result_axes:
+        logp = logp.sum(axis=batch_ndim + result_axes.index(op.axis))
+    return logp
+
+
+@register_measurable_ir("cumsum")
 @node_rewriter([CumOp])
 def find_measurable_cumsums(fgraph, node) -> list[TensorVariable] | None:
     r"""Find `Cumsums`\s for which a `logprob` can be computed."""
@@ -118,15 +129,17 @@ def find_measurable_cumsums(fgraph, node) -> list[TensorVariable] | None:
     if not filter_measurable_variables(node.inputs):
         return None
 
-    new_op = MeasurableCumsum(axis=node.op.axis or 0, mode="add")
+    input_supp_axes = get_support_axes(base_rv)
+    if input_supp_axes is None:
+        return None
+
+    axis = node.op.axis or 0
+    new_op = MeasurableCumsum(
+        axis=axis,
+        input_supp_axes=input_supp_axes,
+        supp_axes=tuple(sorted({axis, *input_supp_axes})),
+        measure_kind=get_measure_kind(base_rv),
+    )
     new_rv = new_op.make_node(base_rv).default_output()
 
     return [new_rv]
-
-
-measurable_ir_rewrites_db.register(
-    "find_measurable_cumsums",
-    find_measurable_cumsums,
-    "basic",
-    "cumsum",
-)

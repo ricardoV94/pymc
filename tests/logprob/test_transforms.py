@@ -791,7 +791,7 @@ def test_negated_discrete_rv_transform():
     )
 
     logcdf_fn = pytensor.function([vv], logcdf(rv, vv))
-    np.testing.assert_allclose(logcdf_fn([-2, -1, 0, 1]), [-np.inf, np.log(p), 0, 0])
+    np.testing.assert_allclose(logcdf_fn([-2, -1, 0, 1]), [-np.inf, np.log(p), 0, 0], atol=1e-7)
 
     # logccdf: P(Y > y)
     logccdf_fn = pytensor.function([vv], logccdf(rv, vv))

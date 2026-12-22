@@ -120,18 +120,26 @@ from pytensor.tensor.math import (
 from pytensor.tensor.variable import TensorVariable
 
 from pymc.logprob.abstract import (
+    ICDFQuery,
+    LogCCDFQuery,
+    LogCDFQuery,
+    LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
-    _icdf,
-    _icdf_helper,
-    _logccdf_helper,
-    _logcdf,
-    _logcdf_helper,
-    _logprob,
-    _logprob_helper,
+    MeasureKind,
+    get_measure_kind,
+    get_support_axes,
+    logccdf_query,
+    logcdf_query,
 )
 from pymc.logprob.conditioning import ConditioningRewriter
-from pymc.logprob.rewriting import register_algebraic, register_inversion, register_measurable_ir
+from pymc.logprob.rewriting import (
+    query_rewriter,
+    register_algebraic,
+    register_inversion,
+    register_logprob_query,
+    register_measurable_ir,
+)
 from pymc.logprob.utils import (
     CheckParameterValue,
     check_potential_measurability,
@@ -222,7 +230,10 @@ def invert_elemwise(fgraph, node):
 
 
 class MeasurableTransform(MeasurableElemwise):
-    """A placeholder used to specify a log-likelihood for a transformed measurable variable."""
+    """An elementwise transform with the measurable input first, followed by its parameters."""
+
+    __props__ = (*MeasurableElemwise.__props__, "supp_axes", "measure_kind")
+    __str__ = MeasurableElemwise.__str__
 
     valid_scalar_types = (
         Exp,
@@ -248,147 +259,20 @@ class MeasurableTransform(MeasurableElemwise):
         Sigmoid,
     )
 
-    # Cannot use `transform` as name because it would clash with the property added by
-    # the `TransformValuesRewrite`
     transform_elemwise: Transform
-    measurable_input_idx: int
 
-    def __init__(self, *args, transform: Transform, measurable_input_idx: int, **kwargs):
+    def __init__(
+        self,
+        *args,
+        transform: Transform,
+        supp_axes,
+        measure_kind: MeasureKind,
+        **kwargs,
+    ):
         self.transform_elemwise = transform
-        self.measurable_input_idx = measurable_input_idx
+        self.supp_axes = supp_axes
+        self.measure_kind = measure_kind
         super().__init__(*args, **kwargs)
-
-
-@_logprob.register(MeasurableTransform)
-def measurable_transform_logprob(op: MeasurableTransform, values, *inputs, **kwargs):
-    """Compute the log-probability graph for a `MeasurabeTransform`."""
-    # TODO: Could other rewrites affect the order of inputs?
-    (value,) = values
-    other_inputs = list(inputs)
-    measurable_input = other_inputs.pop(op.measurable_input_idx)
-
-    # The value variable must still be back-transformed to be on the natural support of
-    # the respective measurable input.
-    backward_value = op.transform_elemwise.backward(value, *other_inputs)
-
-    # Some transformations, like squaring may produce multiple backward values
-    if isinstance(backward_value, tuple):
-        input_logprob = pt.logaddexp(
-            *(
-                _logprob_helper(measurable_input, backward_val, **kwargs)
-                for backward_val in backward_value
-            )
-        )
-    else:
-        input_logprob = _logprob_helper(measurable_input, backward_value)
-
-    jacobian = op.transform_elemwise.log_jac_det(value, *other_inputs)
-
-    if input_logprob.ndim < value.ndim:
-        # For multivariate variables, the Jacobian is diagonal.
-        # We can get the right result by summing the last dimensions
-        # of `transform_elemwise.log_jac_det`
-        ndim_supp = value.ndim - input_logprob.ndim
-        jacobian = jacobian.sum(axis=tuple(range(-ndim_supp, 0)))
-
-    # The jacobian is used to ensure a value in the supported domain was provided
-    return pt.switch(pt.isnan(jacobian), -np.inf, input_logprob + jacobian)
-
-
-@_logcdf.register(MeasurableTransform)
-def measurable_transform_logcdf(op: MeasurableTransform, value, *inputs):
-    """Compute the log-CDF graph for a `MeasurabeTransform`."""
-    other_inputs = list(inputs)
-    measurable_input = other_inputs.pop(op.measurable_input_idx)
-    backward_value = op.transform_elemwise.backward(value, *other_inputs)
-
-    # Fail if transformation is not injective
-    # A TensorVariable is returned in 1-to-1 inversions, and a tuple in 1-to-many
-    if isinstance(backward_value, tuple):
-        raise NotImplementedError
-
-    is_discrete = measurable_input.type.dtype.startswith("int")
-
-    logcdf = _logcdf_helper(measurable_input, backward_value)
-    if is_discrete:
-        # For discrete distributions, P(X >= t) = P(X > t-1)
-        logccdf = _logccdf_helper(measurable_input, backward_value - 1)
-    else:
-        logccdf = _logccdf_helper(measurable_input, backward_value)
-
-    if isinstance(op.scalar_op, Add) or getattr(op.scalar_op, "monotonic_increasing", False):
-        pass
-    elif getattr(op.scalar_op, "monotonic_decreasing", False):
-        logcdf = logccdf
-    # mul is monotonically increasing for scale > 0, and monotonically decreasing otherwise
-    elif isinstance(op.scalar_op, Mul):
-        [scale] = other_inputs
-        logcdf = pt.switch(pt.ge(scale, 0), logcdf, logccdf)
-    # pow is increasing if pow > 0, and decreasing otherwise (even powers are rejected above)!
-    # Care must be taken to handle negative values (https://math.stackexchange.com/a/442362/783483)
-    elif isinstance(op.scalar_op, Pow):
-        if op.transform_elemwise.power < 0:
-            logcdf_zero = _logcdf_helper(measurable_input, 0)
-            logcdf = pt.switch(
-                pt.lt(backward_value, 0),
-                logdiffexp(logcdf_zero, logcdf),
-                pt.logaddexp(logccdf, logcdf_zero),
-            )
-    else:
-        # We don't know if this Op is monotonically increasing/decreasing
-        raise NotImplementedError
-
-    if is_discrete:
-        return logcdf
-
-    # The jacobian is used to ensure a value in the supported domain was provided
-    jacobian = op.transform_elemwise.log_jac_det(value, *other_inputs)
-    return pt.switch(pt.isnan(jacobian), -np.inf, logcdf)
-
-
-@_icdf.register(MeasurableTransform)
-def measurable_transform_icdf(op: MeasurableTransform, value, *inputs):
-    """Compute the inverse CDF graph for a `MeasurabeTransform`."""
-    other_inputs = list(inputs)
-    measurable_input = other_inputs.pop(op.measurable_input_idx)
-
-    # Do not apply rewrite to discrete variables
-    if measurable_input.type.dtype.startswith("int"):
-        raise NotImplementedError("icdf of transformed discrete variables not implemented")
-
-    if isinstance(op.scalar_op, Add) or getattr(op.scalar_op, "monotonic_increasing", False):
-        pass
-    elif getattr(op.scalar_op, "monotonic_decreasing", False):
-        value = 1 - value
-    elif isinstance(op.scalar_op, Mul):
-        [scale] = other_inputs
-        value = pt.switch(pt.lt(scale, 0), 1 - value, value)
-    elif isinstance(op.scalar_op, Pow):
-        if op.transform_elemwise.power < 0:
-            # Note: Negative even powers will be rejected below when inverting the transform
-            # For the remaining negative powers the function is decreasing with a jump around 0
-            # We adjust the value with the mass below zero.
-            # For non-negative RVs with cdf(0)=0, it simplifies to 1 - value
-            cdf_zero = pt.exp(_logcdf_helper(measurable_input, 0))
-            # Use nan to not mask invalid values accidentally
-            value = pt.switch((value >= 0) & (value <= 1), value, np.nan)
-            value = pt.switch(
-                (cdf_zero > 0) & (value < cdf_zero),
-                cdf_zero - value,
-                1 + cdf_zero - value,
-            )
-    else:
-        raise NotImplementedError
-
-    input_icdf = _icdf_helper(measurable_input, value)
-    icdf = op.transform_elemwise.forward(input_icdf, *other_inputs)
-
-    # Fail if transformation is not injective
-    # A TensorVariable is returned in 1-to-1 inversions, and a tuple in 1-to-many
-    if isinstance(op.transform_elemwise.backward(icdf, *other_inputs), tuple):
-        raise NotImplementedError
-
-    return icdf
 
 
 @register_algebraic("transform")
@@ -557,16 +441,20 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
 
     [measurable_input] = measurable_inputs
     [measurable_output] = node.outputs
+    scalar_op = node.op.scalar_op
 
-    # Do not apply rewrite to discrete variables except for their addition and negation
-    if measurable_input.type.dtype.startswith("int"):
+    measure_kind = get_measure_kind(measurable_input)
+    if measure_kind is MeasureKind.DISCRETE:
         if not (
-            find_negated_var(measurable_output) is not None or isinstance(node.op.scalar_op, Add)
+            isinstance(scalar_op, Add) or find_negated_var(measurable_output) is measurable_input
         ):
             return None
-        # Do not allow rewrite if output is cast to a float, because we don't have meta-info on the type of the MeasurableVariable
-        if not measurable_output.type.dtype.startswith("int"):
+        # Integer PMFs may assume that their argument is integral. A promotion to
+        # float can introduce fractional inverse values even for a simple shift.
+        if not np.can_cast(measurable_output.dtype, measurable_input.dtype, casting="same_kind"):
             return None
+    elif measure_kind is not MeasureKind.CONTINUOUS:
+        return None
 
     # Check that other inputs are not potentially measurable, in which case this rewrite
     # would be invalid
@@ -575,20 +463,20 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
     if check_potential_measurability(other_inputs):
         return None
 
-    scalar_op = node.op.scalar_op
-    measurable_input_idx = 0
     transform_inputs: tuple[TensorVariable, ...] = (measurable_input,)
     transform: Transform
 
     if isinstance(scalar_op, Pow):
         # We only allow for the base to be measurable
-        if measurable_input_idx != 0:
+        if measurable_input is not node.inputs[0]:
             return None
         try:
             (power,) = other_inputs
             power = pt.get_underlying_scalar_constant_value(power).item()
         # Power needs to be a constant, if not then proceed to the other case power(base, rv)
         except NotScalarConstantError:
+            return None
+        if power == 0:
             return None
         transform_inputs = (measurable_input, power)
         transform = PowerTransform(power=power)
@@ -605,13 +493,155 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
     else:
         transform = _ELEMWISE_TRANSFORMS[type(scalar_op)]()
 
+    supp_axes = get_support_axes(measurable_input)
+    if supp_axes is None:
+        return None
+    if supp_axes and (
+        isinstance(transform, AbsTransform | CoshTransform)
+        or (isinstance(transform, PowerTransform) and transform.power % 2 == 0)
+    ):
+        return None
+
     transform_op = MeasurableTransform(
         scalar_op=scalar_op,
         transform=transform,
-        measurable_input_idx=measurable_input_idx,
+        supp_axes=supp_axes,
+        measure_kind=measure_kind,
     )
     transform_out = transform_op.make_node(*transform_inputs).default_output()
     return [transform_out]
+
+
+@register_logprob_query("transform")
+@query_rewriter(MeasurableTransform, LogprobQuery)
+def measurable_transform_query(query, expr, value):
+    op, x, *params = expr.owner_op_and_inputs
+    # The inverse needs a full event, and the Jacobian is summed over its support
+    # axes. A lower-rank query can omit leading batch axes.
+    if any(axis < expr.ndim - value.ndim for axis in op.supp_axes):
+        return None
+
+    transform = op.transform_elemwise
+    is_negated = find_negated_var(expr) is not None
+    backward = -value if is_negated else transform.backward(value, *params)
+
+    if op.measure_kind is MeasureKind.DISCRETE or isinstance(op.scalar_op, Add) or is_negated:
+        return query.with_inferred_result_type(x, backward, op.supp_axes)
+
+    branches = backward if isinstance(backward, tuple) else (backward,)
+    logps = [query.with_inferred_result_type(x, branch, op.supp_axes) for branch in branches]
+    logp = logps[0] if len(logps) == 1 else pt.logaddexp(*logps)
+
+    log_jac_det = transform.log_jac_det(value, *params)
+    valid = ~pt.isnan(log_jac_det)
+    if isinstance(op.scalar_op, Exp):
+        valid = valid & (value > 0)
+
+    if op.supp_axes:
+        log_jac_det = pt.atleast_Nd(log_jac_det, n=expr.ndim)
+        valid = pt.atleast_Nd(valid, n=expr.ndim)
+        jacobian_axes = tuple(axis + log_jac_det.ndim - expr.ndim for axis in op.supp_axes)
+        valid_axes = tuple(axis + valid.ndim - expr.ndim for axis in op.supp_axes)
+        log_jac_det = log_jac_det.sum(axis=jacobian_axes)
+        valid = valid.all(axis=valid_axes)
+
+    return pt.switch(valid, logp + log_jac_det, -np.inf)
+
+
+@register_logprob_query("transform")
+@query_rewriter(MeasurableTransform, LogCDFQuery, LogCCDFQuery)
+def measurable_transform_logcdf_query(query, expr, value):
+    op, x, *params = expr.owner_op_and_inputs
+    supp_axes = op.supp_axes
+    transform = op.transform_elemwise
+    is_logccdf = isinstance(query, LogCCDFQuery)
+    reverse_query = logcdf_query if is_logccdf else logccdf_query
+
+    if op.measure_kind is MeasureKind.DISCRETE and isinstance(op.scalar_op, Mul):
+        # Negation reverses the inequality, moving the mass at the boundary.
+        backward = -value
+        tail = reverse_query.with_inferred_result_type(x, backward, supp_axes)
+        logmass = LogprobQuery(tail.type)(x, backward)
+        if is_logccdf:
+            return logdiffexp(tail, logmass)
+        return pt.logaddexp(tail, logmass)
+
+    backward = transform.backward(value, *params)
+    if isinstance(backward, tuple):
+        return None
+
+    if isinstance(op.scalar_op, Add) or getattr(op.scalar_op, "monotonic_increasing", False):
+        result = query.with_inferred_result_type(x, backward, supp_axes)
+    elif getattr(op.scalar_op, "monotonic_decreasing", False):
+        result = reverse_query.with_inferred_result_type(x, backward, supp_axes)
+    elif isinstance(op.scalar_op, Mul):
+        [scale] = params
+        result = pt.switch(
+            pt.ge(scale, 0),
+            query.with_inferred_result_type(x, backward, supp_axes),
+            reverse_query.with_inferred_result_type(x, backward, supp_axes),
+        )
+    elif isinstance(op.scalar_op, Pow):
+        if transform.power > 0:
+            result = query.with_inferred_result_type(x, backward, supp_axes)
+        else:
+            # Negative odd powers are decreasing on each side of zero.
+            logcdf = logcdf_query.with_inferred_result_type(x, backward, supp_axes)
+            logcdf_zero = logcdf_query.with_inferred_result_type(
+                x, pt.zeros_like(backward), supp_axes
+            )
+            result = pt.switch(
+                pt.lt(backward, 0),
+                logdiffexp(logcdf_zero, logcdf),
+                pt.logaddexp(
+                    logccdf_query.with_inferred_result_type(x, backward, supp_axes), logcdf_zero
+                ),
+            )
+            if is_logccdf:
+                result = pt.log1mexp(result)
+    else:
+        return None
+
+    if op.measure_kind is MeasureKind.CONTINUOUS:
+        jacobian = transform.log_jac_det(value, *params)
+        result = pt.switch(pt.isnan(jacobian), 0.0 if is_logccdf else -np.inf, result)
+    return result
+
+
+@register_logprob_query("transform")
+@query_rewriter(MeasurableTransform, ICDFQuery)
+def measurable_transform_icdf_query(query, expr, value):
+    op, x, *params = expr.owner_op_and_inputs
+    if op.measure_kind is MeasureKind.DISCRETE:
+        return None
+
+    transform = op.transform_elemwise
+    if isinstance(op.scalar_op, Add) or getattr(op.scalar_op, "monotonic_increasing", False):
+        pass
+    elif getattr(op.scalar_op, "monotonic_decreasing", False):
+        value = 1 - value
+    elif isinstance(op.scalar_op, Mul):
+        [scale] = params
+        value = pt.switch(pt.lt(scale, 0), 1 - value, value)
+    elif isinstance(op.scalar_op, Pow):
+        if transform.power < 0:
+            # Negative odd powers are decreasing with a jump around zero.
+            cdf_zero = pt.exp(
+                logcdf_query.with_inferred_result_type(x, pt.zeros_like(value), op.supp_axes)
+            )
+            value = pt.switch((value >= 0) & (value <= 1), value, np.nan)
+            value = pt.switch(
+                (cdf_zero > 0) & (value < cdf_zero),
+                cdf_zero - value,
+                1 + cdf_zero - value,
+            )
+    else:
+        return None
+
+    result = transform.forward(query.with_inferred_result_type(x, value, op.supp_axes), *params)
+    if isinstance(transform.backward(result, *params), tuple):
+        return None
+    return result
 
 
 class _UnaryTransform(Transform):

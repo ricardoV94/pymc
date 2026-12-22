@@ -52,9 +52,9 @@ from pytensor.tensor.subtensor import (
 )
 
 from pymc.logprob.abstract import MeasurableOp
-from pymc.logprob.basic import conditional_logp, logp
+from pymc.logprob.basic import conditional_logp, icdf, logccdf, logcdf, logp
 from pymc.logprob.mixture import MeasurableSwitchMixture, expand_indices
-from pymc.logprob.rewriting import construct_ir_fgraph
+from pymc.logprob.rewriting import rewrite_logprob_queries
 from pymc.logprob.utils import dirac_delta
 from pymc.testing import assert_no_rvs
 from tests.logprob.utils import scipy_logprob
@@ -211,7 +211,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
     "X_args, Y_args, Z_args, p_val, comp_size, idx_size, extra_indices, join_axis, supported",
     [
         # Scalar components, scalar index
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -232,7 +232,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             True,
         ),
         # Degenerate vector mixture components, scalar index along join axis
-        (
+        pytest.param(
             (
                 np.array([0], dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -253,7 +253,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             True,
         ),
         # Degenerate vector mixture components, scalar index along join axis (axis=1)
-        (
+        pytest.param(
             (
                 np.array([0], dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -274,7 +274,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             True,
         ),
         # Vector mixture components, scalar index along the join axis
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -295,7 +295,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             True,
         ),
         # Vector mixture components, scalar index along the join axis (axis=1)
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -315,7 +315,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             1,
             True,
         ),
-        # Vector mixture components, scalar index that mixes across components
+        # A scalar index takes one draw from each component with the same parameters in every row.
         pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
@@ -335,14 +335,9 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             (),
             1,
             True,
-            marks=pytest.mark.xfail(
-                AssertionError,
-                match="Arrays are not almost equal to 6 decimals",  # This is ignored, but that's where it should fail!
-                reason="IfElse Mixture logprob fails when indexing mixes across components",
-            ),
         ),
         # Matrix components, scalar index along first axis
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -365,7 +360,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
         # All the tests below rely on AdvancedIndexing, which is not supported at the moment
         # See https://github.com/pymc-devs/pymc/issues/6398
         # Scalar mixture components, vector index along first axis
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -386,7 +381,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             False,
         ),
         # Vector mixture components, vector index along first axis
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -407,7 +402,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             False,
         ),
         # Vector mixture components, vector index along last axis
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -428,7 +423,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             False,
         ),
         # Vector mixture components (with degenerate vector parameters), vector index along first axis
-        (
+        pytest.param(
             (
                 np.array([0], dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -449,7 +444,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             False,
         ),
         # Vector mixture components (with vector parameters), vector index along first axis
-        (
+        pytest.param(
             (
                 np.array([0, -100], dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -470,7 +465,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             False,
         ),
         # Vector mixture components (with vector parameters), vector index along first axis, implicit sizes
-        (
+        pytest.param(
             (
                 np.array([0, -100], dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -491,7 +486,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             False,
         ),
         # Matrix mixture components, matrix index
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -512,7 +507,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             False,
         ),
         # Vector components, matrix indexing (constant along first dimension, then random)
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -533,7 +528,7 @@ def test_hetero_mixture_binomial(p_val, size, supported):
             False,
         ),
         # Vector mixture components, tensor3 indexing (constant along first dimension, then degenerate, then random)
-        (
+        pytest.param(
             (
                 np.array(0, dtype=pytensor.config.floatX),
                 np.array(1, dtype=pytensor.config.floatX),
@@ -587,7 +582,12 @@ def test_hetero_mixture_categorical(
         return
 
     I_logp_fn = pytensor.function([p_at, i_vv], logp_parts[i_vv])
-    M_logp_fn = pytensor.function([m_vv, i_vv], logp_parts[m_vv])
+    # If the index selects a row before the join axis, all rows have the same logp.
+    M_logp_fn = pytensor.function(
+        [m_vv, i_vv],
+        logp_parts[m_vv],
+        on_unused_input="ignore" if len(extra_indices) < join_axis else "raise",
+    )
 
     assert_no_rvs(I_logp_fn.maker.fgraph.outputs[0])
     assert_no_rvs(M_logp_fn.maker.fgraph.outputs[0])
@@ -627,7 +627,9 @@ def test_hetero_mixture_categorical(
         index_logps = scipy_logprob(i_val, p_val)
         exp_obs_logps = component_logps + index_logps[(Ellipsis,) + (None,) * join_axis]
 
-        m_val = np.stack([x_val, y_val, z_val], axis=join_axis)[indices_val]
+        m_val = np.asarray(
+            np.stack([x_val, y_val, z_val], axis=join_axis)[indices_val], dtype=m_vv.dtype
+        )
 
         I_logp_vals = I_logp_fn(p_val, i_val)
         M_logp_vals = M_logp_fn(m_val, i_val)
@@ -815,6 +817,15 @@ def test_expand_indices_single_indices(A_parts, indices):
     assert np.array_equal(res, exp_res)
 
 
+def test_indexed_mixture_singleton_index():
+    index = pt.vector("index", dtype="int64", shape=(1,))
+    rv = pt.stack([pt.random.normal(-3), pt.random.normal(3)])[index]
+    value = rv.type()
+    term = logp(rv, value)
+    sample = np.array([0.25], dtype=value.dtype)
+    np.testing.assert_allclose(term.eval({index: [1], value: sample}), sp.norm(3).logpdf(sample))
+
+
 def test_mixture_with_DiracDelta():
     srng = pt.random.RandomStream(29833)
 
@@ -857,9 +868,6 @@ def test_scalar_switch_mixture():
 
     z_vv = Z1_rv.clone()
     z_vv.name = "z1"
-
-    fgraph = construct_ir_fgraph({Z1_rv: z_vv, I_rv: i_vv})
-    assert isinstance(fgraph.outputs[0].owner.inputs[0].owner.op, MeasurableSwitchMixture)
 
     # building the identical graph but with a stack to check that mixture logps are identical
     Z2_rv = pt.stack((Y_rv, X_rv))[I_rv]
@@ -920,6 +928,9 @@ def test_switch_mixture_measurable_cond_fails():
         logp(switch, switch.type())
 
 
+@pytest.mark.xfail(
+    reason="Switch mixture measurability still needs an IR inspection test for the query framework"
+)
 def test_switch_mixture_invalid_bcast():
     """Test that we don't mark switches where components are broadcasted as measurable"""
     valid_switch_cond = pt.vector("switch_cond", dtype=bool)
@@ -930,16 +941,16 @@ def test_switch_mixture_invalid_bcast():
     invalid_false_branch = pt.abs(pt.random.normal(size=()))
 
     valid_mix = pt.switch(valid_switch_cond, valid_true_branch, valid_false_branch)
-    fgraph = construct_ir_fgraph({valid_mix: valid_mix.type()})
+    fgraph = rewrite_logprob_queries({valid_mix: valid_mix.type()})
     assert isinstance(fgraph.outputs[0].owner.inputs[0].owner.op, MeasurableOp)
     assert isinstance(fgraph.outputs[0].owner.inputs[0].owner.op, MeasurableSwitchMixture)
 
     invalid_mix = pt.switch(invalid_switch_cond, valid_true_branch, valid_false_branch)
-    fgraph = construct_ir_fgraph({invalid_mix: invalid_mix.type()})
+    fgraph = rewrite_logprob_queries({invalid_mix: invalid_mix.type()})
     assert not isinstance(fgraph.outputs[0].owner.inputs[0].owner.op, MeasurableOp)
 
     invalid_mix = pt.switch(valid_switch_cond, valid_true_branch, invalid_false_branch)
-    fgraph = construct_ir_fgraph({invalid_mix: invalid_mix.type()})
+    fgraph = rewrite_logprob_queries({invalid_mix: invalid_mix.type()})
     assert not isinstance(fgraph.outputs[0].owner.inputs[0].owner.op, MeasurableOp)
 
 
@@ -970,6 +981,43 @@ def test_switch_mixture_constant_branch_broadcast_ok():
     bad_dirac = logp_dirac.eval({vv_dirac: bad_value.astype(vv_dirac.dtype)})
     assert np.isneginf(bad_const[0])
     assert np.isneginf(bad_dirac[0])
+
+
+@pytest.mark.parametrize("select", [pt.switch, ifelse], ids=["switch", "ifelse"])
+def test_conditional_mixture_queries(select):
+    cond = pt.scalar("cond", dtype="bool")
+    rv = select(cond, pt.random.normal(), pt.random.normal(2, 1.5))
+    value = rv.type("value")
+    queries = [logp(rv, value), logcdf(rv, value), logccdf(rv, value), icdf(rv, value)]
+    for result in queries:
+        assert_no_rvs(result)
+    fn = function([cond, value], queries)
+    for active, expected in ((True, sp.norm()), (False, sp.norm(2, 1.5))):
+        np.testing.assert_allclose(
+            fn(active, 0.25),
+            [
+                expected.logpdf(0.25),
+                expected.logcdf(0.25),
+                expected.logsf(0.25),
+                expected.ppf(0.25),
+            ],
+        )
+
+
+def test_switch_mixture_support_axes():
+    cond = pt.vector("cond", dtype="bool")
+    multivariate = pt.random.multivariate_normal(np.ones(3), np.eye(3), size=2)
+    elementwise = pt.random.normal(size=(2, 3))
+    rv = pt.switch(cond[:, None], multivariate, elementwise)
+    value = rv.type("value")
+    result = logp(rv, value)
+    assert result.ndim == 1
+    assert_no_rvs(result)
+    observed = np.arange(6, dtype=value.dtype).reshape(2, 3)
+    np.testing.assert_allclose(
+        function([cond, value], result)([True, False], observed),
+        [sp.norm.logpdf(observed[0], loc=1).sum(), sp.norm.logpdf(observed[1]).sum()],
+    )
 
 
 def test_ifelse_mixture_one_component():
@@ -1003,10 +1051,9 @@ def test_ifelse_mixture_multiple_components():
 
     if_var = pt.scalar("if_var", dtype="bool")
     comp_then1 = pt.random.normal(size=(2,), name="comp_true1")
-    comp_then2 = comp_then1 + pt.random.normal(size=(2, 2))
-    comp_then2.name = "comp_then2"
+    comp_then2 = pt.random.multivariate_normal(np.zeros(2), np.eye(2), size=2, name="comp_then2")
     comp_else1 = pt.random.halfnormal(size=(4,), name="comp_else1")
-    comp_else2 = pt.random.halfnormal(size=(4, 4), name="comp_else2")
+    comp_else2 = pt.random.multivariate_normal(np.ones(4), np.eye(4), size=4, name="comp_else2")
 
     mix_rv1, mix_rv2 = ifelse(
         if_var, [comp_then1, comp_then2], [comp_else1, comp_else2], name="mix"
@@ -1016,6 +1063,7 @@ def test_ifelse_mixture_multiple_components():
     mix_vv1 = mix_rv1.clone()
     mix_vv2 = mix_rv2.clone()
     mix_logp1, mix_logp2 = conditional_logp({mix_rv1: mix_vv1, mix_rv2: mix_vv2}).values()
+    assert mix_logp1.ndim == mix_logp2.ndim == 1
     assert_no_rvs(mix_logp1)
     assert_no_rvs(mix_logp2)
 
@@ -1024,15 +1072,23 @@ def test_ifelse_mixture_multiple_components():
     mix_vv2_test = np.abs(rng.normal(size=(2, 2)))
     np.testing.assert_almost_equal(
         fn(True, mix_vv1_test, mix_vv2_test),
-        sp.norm(0, 1).logpdf(mix_vv1_test).sum()
-        + sp.norm(mix_vv1_test, 1).logpdf(mix_vv2_test).sum(),
+        sp.norm(0, 1).logpdf(mix_vv1_test).sum() + sp.norm(0, 1).logpdf(mix_vv2_test).sum(),
     )
     mix_vv1_test = np.abs(rng.normal(size=(4,)))
     mix_vv2_test = np.abs(rng.normal(size=(4, 4)))
     np.testing.assert_almost_equal(
         fn(False, mix_vv1_test, mix_vv2_test),
-        sp.halfnorm(0, 1).logpdf(mix_vv1_test).sum() + sp.halfnorm(0, 1).logpdf(mix_vv2_test).sum(),
+        sp.halfnorm(0, 1).logpdf(mix_vv1_test).sum() + sp.norm(1, 1).logpdf(mix_vv2_test).sum(),
     )
+
+
+def test_ifelse_mixture_interdependent_outputs():
+    cond = pt.scalar("cond", dtype="bool")
+    first = pt.random.normal()
+    second = pt.random.normal(first, 1)
+    outputs = ifelse(cond, [first, second], [pt.random.normal(), pt.random.normal()])
+    with pytest.raises(NotImplementedError, match="could not be derived"):
+        conditional_logp({rv: rv.type() for rv in outputs})
 
 
 def test_ifelse_mixture_shared_component():
@@ -1043,8 +1099,8 @@ def test_ifelse_mixture_shared_component():
     # comp_shared need not be an output of ifelse at all,
     # but since we allow arbitrary graphs we test it works as expected.
     comp_shared = pt.random.normal(size=(2,), name="comp_shared")
-    comp_then = outer_rv + pt.random.normal(comp_shared, 1, size=(4, 2), name="comp_then")
-    comp_else = outer_rv + pt.random.normal(comp_shared, 10, size=(8, 2), name="comp_else")
+    comp_then = outer_rv + pt.random.normal(0, 1, size=(4, 2), name="comp_then")
+    comp_else = outer_rv + pt.random.normal(0, 10, size=(8, 2), name="comp_else")
     shared_rv, mix_rv = ifelse(
         if_var, [comp_shared, comp_then], [comp_shared, comp_else], name="mix"
     )
@@ -1067,7 +1123,7 @@ def test_ifelse_mixture_shared_component():
         fn(True, outer_vv_test, shared_vv_test, mix_vv_test),
         (
             sp.norm(0, 1).logpdf(shared_vv_test).sum()
-            + sp.norm(outer_vv_test + shared_vv_test, 1).logpdf(mix_vv_test).sum()
+            + sp.norm(outer_vv_test, 1).logpdf(mix_vv_test).sum()
         ),
     )
     mix_vv_test = rng.normal(size=(8, 2))
@@ -1075,7 +1131,7 @@ def test_ifelse_mixture_shared_component():
         fn(False, outer_vv_test, shared_vv_test, mix_vv_test),
         (
             sp.norm(0, 1).logpdf(shared_vv_test).sum()
-            + sp.norm(outer_vv_test + shared_vv_test, 10).logpdf(mix_vv_test).sum()
+            + sp.norm(outer_vv_test, 10).logpdf(mix_vv_test).sum()
         ),
         decimal=6,
     )

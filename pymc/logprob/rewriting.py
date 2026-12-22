@@ -35,7 +35,7 @@
 #   SOFTWARE.
 
 from collections.abc import Sequence
-from functools import partial
+from functools import partial, wraps
 
 import numpy as np
 import pytensor.tensor as pt
@@ -43,7 +43,6 @@ import pytensor.tensor as pt
 from pytensor.compile.mode import optdb
 from pytensor.graph.basic import AtomicVariable, Variable
 from pytensor.graph.fg import FunctionGraph
-from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting.basic import (
     GraphRewriter,
     SequentialGraphRewriter,
@@ -57,7 +56,7 @@ from pytensor.graph.rewriting.db import (
     SequenceDB,
     TopoDB,
 )
-from pytensor.graph.traversal import ancestors, truncated_graph_inputs
+from pytensor.graph.traversal import ancestors
 from pytensor.tensor.basic import Alloc
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.random.rewriting import local_subtensor_rv_lift
@@ -72,7 +71,6 @@ from pytensor.tensor.subtensor import (
     Subtensor,
 )
 from pytensor.tensor.type import TensorType
-from pytensor.tensor.variable import TensorVariable
 
 from pymc.logprob.abstract import (
     AbstractLogprobQuery,
@@ -81,17 +79,13 @@ from pymc.logprob.abstract import (
     LogCDFQuery,
     LogprobQuery,
     MeasurableOp,
-    PromisedValuedRV,
-    ValuedRV,
     _icdf_helper,
     _logccdf_helper,
     _logcdf_helper,
     _logprob_helper,
-    valued_rv as legacy_valued_rv,
 )
 from pymc.logprob.conditioning import ConditioningRewriter, valued_rv
 from pymc.logprob.utils import DiracDelta
-from pymc.pytensorf import toposort_replace
 
 inc_subtensor_ops = (IncSubtensor, AdvancedIncSubtensor)
 subtensor_ops = (AdvancedSubtensor, Subtensor)
@@ -103,28 +97,6 @@ def _register_logprob_rewrite(db, *tags, name=None):
         return rewrite
 
     return register
-
-
-@node_rewriter([ValuedRV])
-def local_remove_valued_rv(fgraph, node):
-    rv = node.inputs[0]
-    return [rv]
-
-
-remove_valued_rvs = out2in(local_remove_valued_rv)
-
-
-@node_rewriter([PromisedValuedRV])
-def local_remove_promised_value_rv(fgraph, node):
-    rv = node.inputs[0]
-    return [rv]
-
-
-def remove_promised_valued_rvs(outputs):
-    fgraph = FunctionGraph(outputs=outputs, clone=False)
-    rewrite = out2in(local_remove_promised_value_rv)
-    rewrite.apply(fgraph)
-    return fgraph.outputs
 
 
 @register_canonicalize
@@ -270,20 +242,39 @@ logprob_rewrites_db.register("logprob_queries", logprob_query_rewrites_db, "basi
 register_logprob_query = partial(_register_logprob_rewrite, logprob_query_rewrites_db)
 
 
-@register_logprob_query()
-@node_rewriter([LogprobQuery])
-def dirac_delta_logprob_query(fgraph, node):
-    """Resolve point-mass queries before the final pass removes their wrappers."""
-    expr, value = node.inputs
-    if not isinstance(op := expr.owner_op, DiracDelta):
-        return None
+def query_rewriter(op_type, *query_types):
+    """Match a probability query by the Op that produced its expression.
 
-    [point] = expr.owner.inputs
+    The rule takes (query, expr, value) and returns a replacement variable or
+    None. Omitting query types applies the rule to all probability queries.
+    Use node_rewriter directly for rules that need the full graph.
+    """
+
+    def decorate(rule):
+        @node_rewriter(query_types or (AbstractLogprobQuery,))
+        @wraps(rule)
+        def rewrite(fgraph, node):
+            expr, value = node.inputs
+            if not isinstance(expr.owner_op, op_type):
+                return None
+            result = rule(node.op, expr, value)
+            return None if result is None else [result]
+
+        return rewrite
+
+    return decorate
+
+
+@register_logprob_query()
+@query_rewriter(DiracDelta, LogprobQuery)
+def dirac_delta_logprob_query(query, expr, value):
+    """Resolve point-mass queries before the final pass removes their wrappers."""
+    op, point = expr.owner_op_and_inputs
     value, point = pt.broadcast_arrays(value, point)
     logp = pt.switch(pt.isclose(value, point, rtol=op.rtol, atol=op.atol), 0.0, -np.inf)
-    if (result_type := node.op.result_type) is not None:
+    if (result_type := query.result_type) is not None:
         logp = result_type.filter_variable(logp.astype(result_type.dtype))
-    return [logp]
+    return logp
 
 
 # Rewrites that materialize queries and remove IR Ops
@@ -354,6 +345,7 @@ def materialize_rv_queries(fgraph, node):
     return replacements
 
 
+@register_final_ir("cleanup")
 @node_rewriter([DiracDelta])
 def remove_DiracDelta(fgraph, node):
     r"""Remove `DiracDelta`\s."""
@@ -424,115 +416,8 @@ def rewrite_logprob_queries(
     return fgraph.outputs
 
 
-# Rewrites that remove IR Ops
-cleanup_ir_rewrites_db = LocalGroupDB()
-cleanup_ir_rewrites_db.name = "cleanup_ir_rewrites_db"
-logprob_rewrites_db.register(
-    "cleanup_ir_rewrites",
-    TopoDB(cleanup_ir_rewrites_db, order="out_to_in", ignore_newtrees=True, failure_callback=None),
-    "cleanup",
-    position=5,
-)
-
-cleanup_ir_rewrites_db.register("remove_DiracDelta", remove_DiracDelta, "cleanup")
-cleanup_ir_rewrites_db.register("local_remove_valued_rv", local_remove_valued_rv, "cleanup")
-
-
-def construct_ir_fgraph(
-    rv_values: dict[Variable, Variable],
-    ir_rewriter: GraphRewriter | None = None,
-) -> FunctionGraph:
-    r"""Construct a `FunctionGraph` in measurable IR form for the keys in `rv_values`.
-
-    A custom IR rewriter can be specified. By default,
-    `logprob_rewrites_db.query(RewriteDatabaseQuery(include=["basic"]))` is used.
-
-    Our measurable IR takes the form of a PyTensor graph that is more-or-less
-    equivalent to a given PyTensor graph (i.e. the keys of `rv_values`) but
-    contains `Op`s that are subclasses of the `MeasurableOp` type in
-    place of ones that do not inherit from `MeasurableOp` in the original
-    graph but are nevertheless measurable.
-
-    `MeasurableOp` variables are mapped to log-probabilities, so this IR is how
-    non-trivial log-probabilities are constructed, especially when the
-    "measurability" of a term depends on the measurability of its inputs
-    (e.g. a mixture).
-
-    In some cases, entire sub-graphs in the original graph are replaced with a
-    single measurable node.  In other cases, the relevant nodes are already
-    measurable and there is no difference between the resulting measurable IR
-    graph and the original.  In general, some changes will be present,
-    because--at the very least--canonicalization is always performed and the
-    measurable IR includes manipulations that are not applicable to outside of
-    the context of measurability/log-probabilities.
-
-    Returns
-    -------
-    A `FunctionGraph` of the measurable IR.
-    """
-    fgraph = FunctionGraph(
-        outputs=list(rv_values.keys()),
-        clone=True,
-        copy_orphans=False,
-        copy_inputs=False,
-    )
-
-    # Replace valued RVs by ValuedVar Ops so that rewrites are aware of conditioning points
-    # We use clones of the value variables so that they are not affected by rewrites
-    cloned_values = tuple(v.clone() for v in rv_values.values())
-    ir_rv_values = dict(zip(fgraph.outputs, cloned_values))
-
-    replacements = tuple((rv, legacy_valued_rv(rv, value)) for rv, value in ir_rv_values.items())
-    toposort_replace(fgraph, replacements, reverse=True)
-
-    if ir_rewriter is None:
-        ir_rewriter = logprob_rewrites_db.query(logprob_rewrites_basic_query)
-    ir_rewriter.rewrite(fgraph)
-
-    # Reintroduce original value variables
-    replacements = tuple((cloned_v, v) for v, cloned_v in zip(rv_values.values(), cloned_values))
-    toposort_replace(fgraph, replacements=replacements, reverse=True)
-
-    return fgraph
-
-
 def cleanup_ir(vars: Sequence[Variable]) -> Sequence[Variable]:
     fgraph = FunctionGraph(outputs=vars, clone=False)
     ir_rewriter = logprob_rewrites_db.query(logprob_rewrites_cleanup_query)
     ir_rewriter.rewrite(fgraph)
-    return fgraph.outputs
-
-
-def assume_valued_outputs(outputs: Sequence[TensorVariable]) -> Sequence[TensorVariable]:
-    """Run IR rewrite assuming each output is measured.
-
-    IR variables could depend on each other in a way that looks unmeasurable without a value variable assigned to each.
-    For instance `join([add(x, z), z])` is a potentially measurable join, but `add(x, z)` can look unmeasurable
-    because neither `x` and `z` are valued in the IR representation.
-    This helper runs an inner ir rewrite after giving each output a dummy value variable.
-    We replace inputs by dummies and then undo it so that any dependency on outer variables is preserved.
-    """
-    # Replace inputs by dummy variables (so they are not affected)
-    inputs = [
-        valued_var
-        for valued_var in ancestors(outputs)
-        if (valued_var.owner and isinstance(valued_var.owner.op, ValuedRV))
-    ]
-    replaced_inputs = {
-        var: var.type()
-        for var in truncated_graph_inputs(outputs, ancestors_to_include=inputs)
-        if var in inputs
-    }
-    cloned_outputs = clone_replace(outputs, replace=replaced_inputs)
-
-    dummy_rv_values = {base_var: base_var.type() for base_var in cloned_outputs}
-    fgraph = construct_ir_fgraph(dummy_rv_values)
-    remove_valued_rvs.apply(fgraph)
-
-    # Replace dummy variables by original inputs
-    fgraph.replace_all(
-        tuple((repl, orig) for orig, repl in replaced_inputs.items()),
-        import_missing=True,
-    )
-
     return fgraph.outputs

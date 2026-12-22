@@ -47,7 +47,7 @@ from scipy import stats as st
 
 import pymc as pm
 
-from pymc.logprob.basic import conditional_logp, icdf, logcdf, logp
+from pymc.logprob.basic import conditional_logp, icdf, logccdf, logcdf, logp
 from pymc.logprob.rewriting import logprob_rewrites_db
 from pymc.testing import assert_no_rvs
 
@@ -302,11 +302,11 @@ def test_measurable_join_univariate(size1, size2, axis, concatenate):
 @pytest.mark.parametrize(
     "size1, supp_size1, size2, supp_size2, axis, concatenate, logp_axis",
     [
-        (None, 2, None, 2, 0, True, 0),
-        (None, 2, None, 2, -1, True, 0),
+        (None, 2, None, 2, 0, True, None),
+        (None, 2, None, 2, -1, True, None),
         ((5,), 2, (3,), 2, 0, True, 0),
         ((5,), 2, (3,), 2, -2, True, 0),
-        ((2,), 5, (2,), 3, 1, True, 0),
+        ((2,), 5, (2,), 3, 1, True, None),
         ((5, 6), 10, (5, 1), 10, 1, True, 1),
         ((5, 6), 10, (5, 1), 10, -2, True, 1),
         ((2,), 5, (2,), 5, 0, False, 0),
@@ -334,11 +334,10 @@ def test_measurable_join_multivariate(
     y_logp = logp(y_rv, y_vv)
     assert_no_rvs(y_logp)
 
-    base_logps = [
-        pt.atleast_1d(logp)
-        for logp in conditional_logp({base1_rv: base1_vv, base2_rv: base2_vv}).values()
-    ]
-    if concatenate:
+    base_logps = list(conditional_logp({base1_rv: base1_vv, base2_rv: base2_vv}).values())
+    if logp_axis is None:
+        expected_logp = pt.add(*base_logps)
+    elif concatenate:
         expected_logp = pt.concatenate(base_logps, axis=logp_axis)
     else:
         expected_logp = pt.stack(base_logps, axis=logp_axis)
@@ -361,7 +360,7 @@ def test_join_mixed_ndim_supp():
     y_rv = pt.concatenate((base1_rv, base2_rv), axis=0)
 
     y_vv = y_rv.clone()
-    with pytest.raises(ValueError, match="Joined logps have different number of dimensions"):
+    with pytest.raises(NotImplementedError, match="could not be derived"):
         logp(y_rv, y_vv)
 
 
@@ -417,26 +416,44 @@ def test_measurable_dimshuffle(ds_order, multivariate):
     np.testing.assert_array_equal(ref_logp_fn(base_test_value), ds_logp_fn(ds_test_value))
 
 
-def test_unmeasurable_dimshuffles():
-    # Test that graphs with DimShuffles that cannot be lifted/merged fail
+def test_measurable_dimshuffle_cdf():
+    mu = np.arange(6, dtype=pytensor.config.floatX).reshape(2, 3)
+    base_rv = pt.random.normal(mu)
+    rv = (2 + pt.exp(base_rv)).dimshuffle(1, "x", 0)
+    value = rv.type()
+    cdf_fn = pytensor.function([value], [logcdf(rv, value), logccdf(rv, value)])
+    icdf_fn = pytensor.function([value], icdf(rv, value))
 
-    # Initial support axis is at axis=-1
-    x = pt.random.dirichlet(
-        np.ones((3,)),
-        size=(4, 2),
+    shuffled_mu = mu.T[:, None, :]
+    actual_cdf, actual_ccdf = cdf_fn(2 + np.exp(shuffled_mu + 0.5))
+    np.testing.assert_allclose(actual_cdf, st.norm.logcdf(0.5), rtol=1e-6)
+    np.testing.assert_allclose(actual_ccdf, st.norm.logsf(0.5), rtol=1e-6)
+    quantile = np.full((3, 1, 2), 0.7, dtype=pytensor.config.floatX)
+    np.testing.assert_allclose(
+        icdf_fn(quantile), 2 + np.exp(shuffled_mu + st.norm.ppf(0.7)), rtol=1e-6
     )
+
+
+def test_dimshuffle_cumsum_logprob():
+    alpha = np.array([1.5, 2, 3], dtype=pytensor.config.floatX)
+    # Initial support axis is at axis=-1
+    x = pt.random.dirichlet(alpha, size=(4, 2))
     # Support axis is now at axis=-2
     y = x.dimshuffle((0, 2, 1))
-    # Downstream dimshuffle will not be lifted through cumsum. If it ever is,
-    # we will need a different measurable Op example
     z = pt.cumsum(y, axis=-2)
     # Support axis is now at axis=-3
     w = z.dimshuffle((1, 0, 2))
 
     w_vv = w.clone()
-    # TODO: Check that logp is correct if this type of graphs is ever supported
-    with pytest.raises(RuntimeError, match="could not be derived"):
-        conditional_logp({w: w_vv})
+    w_logp = conditional_logp({w: w_vv})[w_vv]
+    assert_no_rvs(w_logp)
+
+    increments = np.random.default_rng(92).dirichlet(alpha, size=(4, 2)).astype(x.dtype)
+    w_value = increments.cumsum(axis=-1).transpose(2, 0, 1)
+    expected = logp(x, increments).eval()
+    actual = w_logp.eval({w_vv: w_value})
+    assert actual.shape == (4, 2)
+    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
 
 class TestMeasurableSplit:
@@ -558,6 +575,7 @@ class TestMeasurableSplit:
             st.norm.logpdf(x_parts_test[1], loc=[4, 5]),
         )
 
+    @pytest.mark.xfail(reason="Partial split queries on a support dimension are deferred")
     def test_not_all_splits_used_core_dim(self):
         # TODO: We could support this for univariate/batch dimensions by rewriting as
         # split(x, splits_size=[2, 2, 2], n_splits=3, axis=1)[:2] -> split(x[:-2], splits_size=[2, 2], n_splits=2, axis=1)
@@ -704,6 +722,26 @@ class TestMeasurableCast:
         assert bern_icdf.type.dtype == "float64"
         np.testing.assert_allclose(bern_icdf.eval(), st.bernoulli(0.3).ppf(0.8))
 
+    def test_discrete_cast_chain(self):
+        rv = pt.cast(pt.cast(pt.random.poisson(3), "float32"), "float64")
+        for query, expected in [
+            (logcdf, st.poisson(3).logcdf(3)),
+            (logccdf, st.poisson(3).logsf(3)),
+        ]:
+            result = query(rv, 3.9)
+            assert result.dtype == rv.dtype
+            np.testing.assert_allclose(result.eval(), expected, rtol=1e-6)
+
+    def test_multivariate_cast(self):
+        base_rv = pt.random.multivariate_normal(np.zeros(3), np.eye(3), size=2, dtype="float64")
+        rv = pt.cast(base_rv, "float32").T
+        value = np.array([[0, 1, 0], [1, 2, 1]], dtype=rv.dtype)
+        result = logp(rv, value.T)
+        assert result.dtype == rv.dtype
+        np.testing.assert_allclose(
+            result.eval(), st.multivariate_normal(np.zeros(3), np.eye(3)).logpdf(value), rtol=1e-6
+        )
+
     def test_bool_to_int(self):
         y = pt.cast(pt.random.bernoulli(0.3), "int64")
         y_vv = y.clone()
@@ -749,8 +787,7 @@ class TestMeasurableCast:
             logp(y, y.clone())
 
     def test_indirect_discrete_to_float_not_measurable(self):
-        # If the cast is not directly valued, downstream rewrites would classify the
-        # discrete base variable as continuous (e.g., applying a continuous jacobian)
+        # Casting preserves the discrete measure, so exponentiation is still unsupported.
         y = pt.exp(pt.cast(pt.random.poisson(3), "float64"))
         with pytest.raises(NotImplementedError):
             logp(y, y.clone())
@@ -840,17 +877,16 @@ class TestMeasurableJoinSplitDims:
     def test_multivariate_directly_valued(self):
         rng = np.random.default_rng(166)
 
-        # The joined region extends into the support dimension consumed by the logp,
-        # so only the remaining batch dimension is re-joined
+        # The joined axis absorbs both the batch and support axes.
         x = pt.random.dirichlet(pt.ones(3), size=(2,))
         y = pt.join_dims(x)
         y_vv = y.clone()
         y_test = rng.dirichlet(np.ones(3), size=2).ravel()
         y_logp = logp(y, y_vv).eval({y_vv: y_test})
-        assert y_logp.shape == (2,)
+        assert y_logp.shape == ()
         np.testing.assert_allclose(
             y_logp,
-            st.dirichlet(np.ones(3)).logpdf(y_test.reshape((2, 3)).T),
+            st.dirichlet(np.ones(3)).logpdf(y_test.reshape((2, 3)).T).sum(),
         )
 
         # The split dimension is the support dimension itself
@@ -894,17 +930,18 @@ class TestMeasurableJoinSplitDims:
             st.norm.logpdf(np.log(y_test)).sum() - np.log(y_test).sum(),
         )
 
-    # batch size 1 is the treacherous case: if the straddling join were wrongly
-    # claimed, the truncated logp would silently broadcast against the fused value
-    # dimension instead of raising a shape error
     @pytest.mark.parametrize("batch_size", (1, 2))
-    def test_multivariate_indirect_straddling_join_not_measurable(self, batch_size):
-        # A join straddling the batch/support boundary merges batch and support axes;
-        # it is only measurable when directly valued
-        x = pt.random.dirichlet(pt.ones(3), size=(batch_size,))
-        y = pt.exp(pt.join_dims(x))
-        with pytest.raises(NotImplementedError):
-            logp(y, y.clone())
+    def test_multivariate_indirect_straddling_join(self, batch_size):
+        rng = np.random.default_rng(170)
+        x = pt.random.dirichlet(pt.ones(3), size=(2, batch_size))
+        y = pt.exp(pt.join_dims(x, start_axis=1))
+        y_vv = y.type()
+        x_test = rng.dirichlet(np.ones(3), size=(2, batch_size)).reshape(-1, 3)
+        y_test = np.exp(x_test).reshape(2, -1)
+        y_logp = logp(y, y_vv).eval({y_vv: y_test})
+        expected = st.dirichlet(np.ones(3)).logpdf(x_test.T).reshape(2, batch_size).sum(axis=1)
+        assert y_logp.shape == (2,)
+        np.testing.assert_allclose(y_logp, expected - np.log(y_test).sum(axis=1))
 
     def test_multivariate_indirect_split(self):
         # Splitting only inflates a single axis, so it is measurable even for

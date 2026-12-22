@@ -67,18 +67,16 @@ from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.variable import TensorConstant
 
 from pymc.logprob.abstract import (
+    ICDFQuery,
+    LogCCDFQuery,
+    LogCDFQuery,
+    LogprobQuery,
     MeasurableElemwise,
     MeasureKind,
-    _icdf,
-    _icdf_helper,
-    _logccdf_helper,
-    _logcdf,
-    _logcdf_helper,
-    _logprob,
     get_measure_kind,
     get_support_axes,
 )
-from pymc.logprob.rewriting import measurable_ir_rewrites_db
+from pymc.logprob.rewriting import query_rewriter, register_logprob_query, register_measurable_ir
 from pymc.logprob.utils import (
     CheckParameterValue,
     check_potential_measurability,
@@ -102,6 +100,7 @@ class MeasurableClip(MeasurableElemwise):
         super().__init__(scalar_clip)
 
 
+@register_measurable_ir("censoring")
 @node_rewriter(tracks=[clip])
 def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     # TODO: Canonicalize x[x>ub] = ub -> clip(x, x, ub)
@@ -164,22 +163,14 @@ def find_measurable_clips(fgraph: FunctionGraph, node: Apply) -> list[TensorVari
     )
     # Dropping an infinite bound also drops the upcast it forced on the original clip,
     # which must be restored for the replacement to be type-compatible.
-    # The cast is left plain so that `find_measurable_casts` is the one to claim it:
-    # a discrete base hidden behind a float cast is only measurable when directly valued
+    # Let the Cast rewrite carry the clipped variable's measure through the upcast.
     out_dtype = node.outputs[0].type.dtype
     if clipped_rv.type.dtype != out_dtype:
         clipped_rv = pt.cast(clipped_rv, out_dtype)
     return [clipped_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_clips",
-    find_measurable_clips,
-    "basic",
-    "censoring",
-)
-
-
+@register_measurable_ir("censoring")
 @node_rewriter(tracks=[maximum, minimum])
 def measurable_max_min_to_clip(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     """Convert one-sided censoring maximum(x, c) and minimum(x, c) to clip form.
@@ -206,111 +197,60 @@ def measurable_max_min_to_clip(fgraph: FunctionGraph, node: Apply) -> list[Tenso
         return [pt.clip(measurable_input, measurable_input, other_input)]
 
 
-measurable_ir_rewrites_db.register(
-    "measurable_max_min_to_clip",
-    measurable_max_min_to_clip,
-    "basic",
-    "censoring",
-)
+@register_logprob_query("censoring")
+@query_rewriter(MeasurableClip)
+def measurable_clip_query(query, expr, value):
+    op, base_rv, lower_bound, upper_bound = expr.owner_op_and_inputs
 
+    has_lower = lower_bound is not base_rv
+    has_upper = upper_bound is not base_rv
+    supp_axes = op.supp_axes or ()
+    is_logccdf = isinstance(query, LogCCDFQuery)
+    if is_logccdf and query.result_type is None:
+        query = LogCCDFQuery(query.infer_result_type(expr, value, supp_axes))
 
-@_logprob.register(MeasurableClip)
-def clip_logprob(op, values, base_rv, lower_bound, upper_bound, **kwargs):
-    r"""Logprob of a clipped censored distribution.
+    result = query.with_inferred_result_type(base_rv, value, supp_axes)
 
-    The probability is given by
-    .. math::
-        \begin{cases}
-            0 & \text{for } x < lower, \\
-            \text{CDF}(lower, dist) & \text{for } x = lower, \\
-            \text{P}(x, dist) & \text{for } lower < x < upper, \\
-            1-\text{CDF}(upper, dist) & \text {for} x = upper, \\
-            0 & \text{for } x > upper,
-        \end{cases}
+    if isinstance(query, LogprobQuery):
+        # Clipping pools the tails into point masses at the bounds.
+        if has_upper:
+            measure_kind = get_measure_kind(base_rv)
+            if measure_kind not in (MeasureKind.CONTINUOUS, MeasureKind.DISCRETE):
+                return None
+            ccdf_query = LogCCDFQuery(query.result_type)
+            upper_mass = ccdf_query.with_inferred_result_type(base_rv, value, supp_axes)
+            if measure_kind is MeasureKind.DISCRETE:
+                upper_mass = pt.logaddexp(upper_mass, result)
+            result = pt.switch(
+                pt.eq(value, upper_bound),
+                upper_mass,
+                pt.switch(pt.gt(value, upper_bound), -np.inf, result),
+            )
+        if has_lower:
+            cdf_query = LogCDFQuery(query.result_type)
+            lower_mass = cdf_query.with_inferred_result_type(base_rv, value, supp_axes)
+            result = pt.switch(
+                pt.eq(value, lower_bound),
+                lower_mass,
+                pt.switch(pt.lt(value, lower_bound), -np.inf, result),
+            )
+    elif isinstance(query, ICDFQuery):
+        if has_lower:
+            result = pt.maximum(result, lower_bound)
+        if has_upper:
+            result = pt.minimum(result, upper_bound)
+    else:
+        lower_tail, upper_tail = (0.0, -np.inf) if is_logccdf else (-np.inf, 0.0)
+        if has_upper:
+            result = pt.switch(pt.ge(value, upper_bound), upper_tail, result)
+        if has_lower:
+            result = pt.switch(pt.lt(value, lower_bound), lower_tail, result)
 
-    """
-    (value,) = values
-
-    base_rv_op = base_rv.owner.op
-    base_rv_inputs = base_rv.owner.inputs
-
-    logprob = _logprob(base_rv_op, (value,), *base_rv_inputs, **kwargs)
-    logcdf = _logcdf(base_rv_op, value, *base_rv_inputs)
-
-    if base_rv_op.name:
-        logprob.name = f"{base_rv_op}_logprob"
-        logcdf.name = f"{base_rv_op}_logcdf"
-
-    if upper_bound is not base_rv:
-        logccdf = _logccdf_helper(base_rv, value)
-
-        # For right clipped discrete RVs, we need to add an extra term
-        # corresponding to the pmf at the upper bound
-        if base_rv.dtype.startswith("int"):
-            logccdf = pt.logaddexp(logccdf, logprob)
-
-        logprob = pt.switch(
-            pt.eq(value, upper_bound),
-            logccdf,
-            pt.switch(pt.gt(value, upper_bound), -np.inf, logprob),
+    if has_lower and has_upper:
+        result = CheckParameterValue("lower_bound <= upper_bound")(
+            result, pt.all(pt.le(lower_bound, upper_bound))
         )
-    if lower_bound is not base_rv:
-        logprob = pt.switch(
-            pt.eq(value, lower_bound),
-            logcdf,
-            pt.switch(pt.lt(value, lower_bound), -np.inf, logprob),
-        )
-
-    if lower_bound is not base_rv and upper_bound is not base_rv:
-        logprob = CheckParameterValue("lower_bound <= upper_bound")(
-            logprob, pt.all(pt.le(lower_bound, upper_bound))
-        )
-
-    return logprob
-
-
-@_logcdf.register(MeasurableClip)
-def clip_logcdf(op, value, base_rv, lower_bound, upper_bound):
-    r"""Log-CDF of a clipped censored distribution.
-
-    .. math::
-        \begin{cases}
-            0 & \text{for } x < lower, \\
-            \text{CDF}(x, dist) & \text{for } lower <= x < upper, \\
-            1 & \text{for } x >= upper,
-        \end{cases}
-    """
-    logcdf = _logcdf_helper(base_rv, value)
-
-    if upper_bound is not base_rv:
-        logcdf = pt.switch(pt.ge(value, upper_bound), 0.0, logcdf)
-    if lower_bound is not base_rv:
-        logcdf = pt.switch(pt.lt(value, lower_bound), -np.inf, logcdf)
-
-    if lower_bound is not base_rv and upper_bound is not base_rv:
-        logcdf = CheckParameterValue("lower_bound <= upper_bound")(
-            logcdf, pt.all(pt.le(lower_bound, upper_bound))
-        )
-
-    return logcdf
-
-
-@_icdf.register(MeasurableClip)
-def clip_icdf(op, value, base_rv, lower_bound, upper_bound):
-    # The point masses at the bounds absorb the respective tail quantiles
-    icdf = _icdf_helper(base_rv, value)
-
-    if lower_bound is not base_rv:
-        icdf = pt.maximum(icdf, lower_bound)
-    if upper_bound is not base_rv:
-        icdf = pt.minimum(icdf, upper_bound)
-
-    if lower_bound is not base_rv and upper_bound is not base_rv:
-        icdf = CheckParameterValue("lower_bound <= upper_bound")(
-            icdf, pt.all(pt.le(lower_bound, upper_bound))
-        )
-
-    return icdf
+    return result
 
 
 class MeasurableRound(MeasurableElemwise):
@@ -321,6 +261,7 @@ class MeasurableRound(MeasurableElemwise):
     supp_axes = ()
 
 
+@register_measurable_ir("censoring")
 @node_rewriter(tracks=[ceil, floor, round_half_to_even, round_half_away_from_zero, trunc])
 def find_measurable_roundings(fgraph: FunctionGraph, node: Apply) -> list[TensorVariable] | None:
     if not filter_measurable_variables(node.inputs):
@@ -344,7 +285,7 @@ def find_measurable_roundings(fgraph: FunctionGraph, node: Apply) -> list[Tensor
     # than assumed continuous. Once MeasurableVariables carry the meta-information of
     # the RV they encapsulate (https://github.com/pymc-devs/pymc/issues/6360), the
     # support can be read off the base variable directly and this may be relaxed.
-    if not isinstance(base_var.owner.op, RandomVariable):
+    if not isinstance(base_var.owner.op, RandomVariable) or get_support_axes(base_var) != ():
         return None
 
     rounded_op = MeasurableRound(node.op.scalar_op)
@@ -353,16 +294,9 @@ def find_measurable_roundings(fgraph: FunctionGraph, node: Apply) -> list[Tensor
     return [rounded_rv]
 
 
-measurable_ir_rewrites_db.register(
-    "find_measurable_roundings",
-    find_measurable_roundings,
-    "basic",
-    "censoring",
-)
-
-
-@_logprob.register(MeasurableRound)
-def round_logprob(op, values, base_rv, **kwargs):
+@register_logprob_query("censoring")
+@query_rewriter(MeasurableRound, LogprobQuery)
+def measurable_round_query(query, expr, value):
     r"""Logprob of a rounded censored distribution.
 
     The probability of a distribution rounded to the nearest integer is given by
@@ -391,7 +325,7 @@ def round_logprob(op, values, base_rv, **kwargs):
     for negative values, with both intervals pooled at zero.
 
     """
-    (value,) = values
+    op, base_rv = expr.owner_op_and_inputs
 
     if not value.type.dtype.startswith("float"):
         # The Ops below snap the value onto the cell whose mass it asks for, and only
@@ -424,15 +358,9 @@ def round_logprob(op, values, base_rv, **kwargs):
     else:
         raise TypeError(f"Unsupported scalar_op {op.scalar_op}")  # pragma: no cover
 
-    base_rv_op = base_rv.owner.op
-    base_rv_inputs = base_rv.owner.inputs
-
-    logcdf_upper = _logcdf(base_rv_op, value_upper, *base_rv_inputs)
-    logcdf_lower = _logcdf(base_rv_op, value_lower, *base_rv_inputs)
-
-    if base_rv_op.name:
-        logcdf_upper.name = f"{base_rv_op}_logcdf_upper"
-        logcdf_lower.name = f"{base_rv_op}_logcdf_lower"
+    cdf_query = LogCDFQuery(query.result_type)
+    logcdf_upper = cdf_query.with_inferred_result_type(base_rv, value_upper, op.supp_axes)
+    logcdf_lower = cdf_query.with_inferred_result_type(base_rv, value_lower, op.supp_axes)
 
     # TODO: Figure out better solution to avoid this circular import
     from pymc.math import logdiffexp

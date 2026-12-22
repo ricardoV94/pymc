@@ -16,9 +16,21 @@ import pytensor.tensor as pt
 from pytensor.graph.rewriting.basic import node_rewriter
 from pytensor.tensor.math import _matmul
 
-from pymc.logprob.abstract import MeasurableBlockwise, MeasurableOp, _logprob, _logprob_helper
+from pymc.logprob.abstract import (
+    LogprobQuery,
+    MeasurableBlockwise,
+    MeasurableOp,
+    MeasureKind,
+    get_measure_kind,
+    get_support_axes,
+)
 from pymc.logprob.conditioning import ConditioningRewriter
-from pymc.logprob.rewriting import measurable_ir_rewrites_db, register_inversion
+from pymc.logprob.rewriting import (
+    query_rewriter,
+    register_inversion,
+    register_logprob_query,
+    register_measurable_ir,
+)
 from pymc.logprob.utils import check_potential_measurability, filter_measurable_variables
 
 
@@ -65,37 +77,51 @@ def invert_matmul(fgraph, node):
 class MeasurableMatMul(MeasurableBlockwise):
     """Measurable matrix multiplication operation."""
 
-    right_measurable: bool
+    __props__ = (*MeasurableBlockwise.__props__, "right_measurable", "input_supp_axes", "supp_axes")
+    measure_kind = MeasureKind.CONTINUOUS
 
-    def __init__(self, measurable_right: bool, **kwargs):
-        self.right_measurable = measurable_right
+    def __init__(self, *, right_measurable, input_supp_axes, supp_axes, **kwargs):
         super().__init__(**kwargs)
+        self.right_measurable = right_measurable
+        self.input_supp_axes = input_supp_axes
+        self.supp_axes = supp_axes
 
 
-@_logprob.register(MeasurableMatMul)
-def logprob_measurable_matmul(op, values, l, r):  # noqa: E741
-    [y_value] = values
+@register_logprob_query("linalg")
+@query_rewriter(MeasurableMatMul, LogprobQuery)
+def measurable_matmul_query(query, expr, y_value):
+    op, left, right = expr.owner_op_and_inputs
+    y_value = pt.atleast_Nd(y_value, n=expr.ndim)
+    batch_ndim = y_value.ndim - expr.ndim
     if op.right_measurable:
-        A, x = l, r
-        x_value = pt.linalg.solve(A, y_value)
+        A, x = left, right
+        repetitions = y_value.shape[-1]
     else:
-        x, A = l, r
-        x_value = pt.linalg.solve(A.mT, y_value.mT).mT
+        x, A = left, right
+        repetitions = y_value.shape[-2]
+    x_value = inverse_matmul(A, y_value, invert_right=op.right_measurable)
 
-    x_logp = _logprob_helper(x, x_value)
+    result_type = query.infer_result_type(expr, y_value, op.supp_axes)
+    x_logp = LogprobQuery(result_type).with_inferred_result_type(x, x_value, op.input_supp_axes)
+    result_axes = query.result_axes(x.ndim, op.input_supp_axes)
+    reduce_axes = tuple(
+        batch_ndim + i for i, axis in enumerate(result_axes) if axis in op.supp_axes
+    )
+    if reduce_axes:
+        x_logp = x_logp.sum(axis=reduce_axes)
 
-    # The operation has a support dimensionality of 2
-    # We need to reduce it if it's still present in the base logp
-    if x_logp.type.ndim == x_value.type.ndim:
-        x_logp = pt.sum(x_logp, axis=(-1, -2))
-    elif x_logp.type.ndim == x_value.type.ndim - 1:
-        x_logp = pt.sum(x_logp, axis=-1)
+    _, log_abs_det = pt.linalg.slogdet(A)
+    log_abs_jac_det = repetitions * log_abs_det
+    batch_supp_axes = tuple(batch_ndim + axis for axis in op.supp_axes if axis < x.ndim - 2)
+    if batch_supp_axes:
+        log_abs_jac_det = pt.broadcast_to(log_abs_jac_det, y_value.shape[:-2]).sum(
+            axis=batch_supp_axes
+        )
 
-    _, log_abs_jac_det = pt.linalg.slogdet(A)
-
-    return x_logp - log_abs_jac_det
+    return (x_logp - log_abs_jac_det).astype(result_type.dtype)
 
 
+@register_measurable_ir("linalg")
 @node_rewriter(tracks=[_matmul])
 def find_measurable_matmul(fgraph, node):
     """Find measurable matrix-matrix multiplication operations."""
@@ -103,41 +129,32 @@ def find_measurable_matmul(fgraph, node):
         return None
 
     [out] = node.outputs
-    [l, r] = node.inputs  # noqa: E741
+    left, right = node.inputs
 
-    # Check that not both a and r are measurable
-    measurable_inputs = filter_measurable_variables([l, r])
+    measurable_inputs = filter_measurable_variables(node.inputs)
     if len(measurable_inputs) != 1:
         return None
 
     [measurable_input] = measurable_inputs
-
-    # Check the measurable input is not broadcasted
-    if measurable_input.type.broadcastable[:-2] != out.type.broadcastable[:-2]:
+    input_supp_axes = get_support_axes(measurable_input)
+    if input_supp_axes is None or get_measure_kind(measurable_input) is not MeasureKind.CONTINUOUS:
         return None
 
-    measurable_right = measurable_input is r
-    A = l if measurable_right else r
+    right_measurable = measurable_input is right
+    A = left if right_measurable else right
 
-    # Check if the static shape already reveals a non-square matrix,
-    if (
-        A.type.shape[-1] is not None
-        and A.type.shape[-2] is not None
-        and A.type.shape[-1] != A.type.shape[-2]
-    ):
+    if not matmul_has_inverse_shape(A, measurable_input, out):
         return None
 
     # Check the other input is not potentially measurable
     if check_potential_measurability([A]):
         return None
 
-    measurable_matmul = MeasurableMatMul(measurable_right=measurable_right, **node.op._props_dict())
-    return [measurable_matmul(l, r)]
-
-
-measurable_ir_rewrites_db.register(
-    find_measurable_matmul.__name__,
-    find_measurable_matmul,
-    "basic",
-    "linalg",
-)
+    supp_axes = tuple(sorted({*input_supp_axes, out.ndim - 2, out.ndim - 1}))
+    measurable_matmul = MeasurableMatMul(
+        right_measurable=right_measurable,
+        input_supp_axes=input_supp_axes,
+        supp_axes=supp_axes,
+        **node.op._props_dict(),
+    )
+    return [measurable_matmul(left, right)]
