@@ -47,7 +47,14 @@ from scipy import stats as st
 
 import pymc as pm
 
-from pymc.logprob.basic import conditional_logp, icdf, logccdf, logcdf, logp
+from pymc.logprob.basic import (
+    conditional_logp,
+    icdf,
+    logccdf,
+    logcdf,
+    logp,
+    transformed_conditional_logp,
+)
 from pymc.logprob.rewriting import logprob_rewrites_db
 from pymc.testing import assert_no_rvs
 
@@ -550,6 +557,24 @@ class TestMeasurableSplit:
             logp_total,
             scipy_dirichlet_logpdf(np.concatenate(x_parts_test, axis=1), alpha),
         )
+
+    @pytest.mark.xfail(
+        raises=NotImplementedError,
+        strict=True,
+        reason="Split waits for all queries so transformed pieces share one joint logp",
+    )
+    def test_one_factor_with_all_split_values_known(self):
+        x, y = pt.split(pt.random.normal(size=2), splits_size=[1, 1])
+        exp_x = pt.exp(x)
+        value = exp_x.type()
+        # A known sibling may still have a query coming through a transform.
+        # Supporting subsets would require distinguishing that case from this one.
+        [term] = transformed_conditional_logp(
+            [exp_x],
+            rvs_to_values={exp_x: value, y: pt.zeros(1)},
+            rvs_to_transforms={},
+        )
+        np.testing.assert_allclose(term.eval({value: [2.0]}), st.lognorm.logpdf([2.0], s=1))
 
     @pytest.mark.xfail(
         reason="Rewrite from partial split to split on subtensor not implemented yet"
