@@ -134,6 +134,11 @@ model_logp                                       # ==> -6.6973152
 
 ## Behind the scenes of the ``logp`` function
 
+:::{note}
+The discussion below describes an earlier PyMC implementation. For the
+current graph rewrites and value transforms, see {doc}`logprob`.
+:::
+
 The ``logp`` function is straightforward - it is a PyTensor function within each distribution.
 It has the following signature:
 

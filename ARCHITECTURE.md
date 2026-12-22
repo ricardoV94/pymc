@@ -77,6 +77,8 @@ Contains distribution definitions and supporting logic, including:
 
 ## `pymc/logprob/`
 Implements log-probability inference and graph rewrites, building on PyTensor.
+See [How PyMC derives log probabilities](docs/source/contributing/logprob.md)
+for a worked example of conditioning, inversion and joint probability queries.
 
 ## `pymc/sampling/`
 Sampling functionality is organized as a package rather than a single module:
