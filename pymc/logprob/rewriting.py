@@ -41,7 +41,7 @@ import numpy as np
 import pytensor.tensor as pt
 
 from pytensor.compile.mode import optdb
-from pytensor.graph.basic import AtomicVariable, Variable
+from pytensor.graph.basic import AtomicVariable, Variable, equal_computations
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.rewriting.basic import (
     GraphRewriter,
@@ -290,6 +290,57 @@ logprob_rewrites_db.register(
 )
 
 
+def _joint_logprob(fgraph, outputs):
+    """Call the joint logp once per point and select the requested factors."""
+    clients = [
+        [
+            client
+            for client, index in fgraph.clients[out]
+            if index == 0 and isinstance(client.op, LogprobQuery)
+        ]
+        for out in outputs
+    ]
+    # One query per output can define a joint point even if the queries
+    # reached the producer through different rewrites. Never pair multiple
+    # inverse branches by their order in the client lists.
+    if all(len(queries) == 1 for queries in clients):
+        values = [query.inputs[1] for [query] in clients]
+    else:
+        values = [None] * len(outputs)
+
+    for i, out in enumerate(outputs):
+        binding = ConditioningRewriter.conditioning_binding(fgraph, out)
+        if binding is None:
+            continue
+        known = binding.inputs[1]
+        # Inversion and the query rewrite can independently build log(u)
+        # for the same observation exp(x) = u.
+        if values[i] is None or (
+            values[i] is not known and not equal_computations([values[i]], [known])
+        ):
+            values[i] = known
+
+    point = tuple(values)
+    groups = {}
+    for i, queries in enumerate(clients):
+        for query in queries:
+            # A request overrides its own coordinate only.
+            value = query.inputs[1]
+            at = point if value is point[i] else (*point[:i], value, *point[i + 1 :])
+            if None in at:
+                return None
+            groups.setdefault(at, []).append((i, query))
+
+    terms = {}
+    for point, requests in groups.items():
+        factors = _logprob_helper(outputs[0], *point, **fgraph.logprob_kwargs)
+        if not isinstance(factors, tuple | list) or len(factors) != len(outputs):
+            return None
+        for i, query in requests:
+            terms[query] = factors[i]
+    return terms
+
+
 @register_final_ir()
 @node_rewriter([AbstractLogprobQuery])
 def materialize_rv_queries(fgraph, node):
@@ -297,45 +348,31 @@ def materialize_rv_queries(fgraph, node):
     if not isinstance(rv.owner_op, MeasurableOp):
         return None
 
-    queries = [node]
     try:
         match node.op:
             case LogprobQuery():
                 outputs = [out for out in rv.owner.outputs if not isinstance(out.type, RandomType)]
                 if len(outputs) > 1:
-                    # Query peeling has finished, so all sibling observations are visible here.
-                    queries = []
-                    for out in outputs:
-                        clients = [
-                            client
-                            for client, index in fgraph.clients[out]
-                            if index == 0 and isinstance(client.op, LogprobQuery)
-                        ]
-                        if len(clients) != 1:
-                            return None
-                        queries.extend(clients)
-                values = [query.inputs[1] for query in queries]
-                result = _logprob_helper(outputs[0], *values, **fgraph.logprob_kwargs)
+                    terms = _joint_logprob(fgraph, outputs)
+                    if terms is None:
+                        return None
+                else:
+                    terms = {node: _logprob_helper(rv, value, **fgraph.logprob_kwargs)}
             case LogCDFQuery():
-                result = _logcdf_helper(rv, value)
+                terms = {node: _logcdf_helper(rv, value)}
             case LogCCDFQuery():
-                result = _logccdf_helper(rv, value)
+                terms = {node: _logccdf_helper(rv, value)}
             case ICDFQuery():
-                result = _icdf_helper(rv, value)
+                terms = {node: _icdf_helper(rv, value)}
             case _:
                 return None
     except NotImplementedError:
         return None
 
-    if not isinstance(result, tuple | list):
-        result = [result]
-    elif len(queries) == 1:
-        return None
-    if len(result) != len(queries):
-        return None
-
     replacements = {}
-    for query, term in zip(queries, result, strict=True):
+    for query, term in terms.items():
+        if isinstance(term, tuple | list):
+            return None
         [output] = query.outputs
         if isinstance(query.op.result_type, TensorType):
             term = output.type.filter_variable(term.astype(output.dtype))
@@ -390,7 +427,7 @@ def rewrite_logprob_queries(
         ConditioningRewriter.seed_conditioning(fgraph, is_query_target)
     ir_rewriter.rewrite(fgraph)
     if rv_values:
-        # A caller-supplied rewriter may omit the inversion stage.
+        # Drop joint values and any bindings left by a custom rewriter.
         ConditioningRewriter.discard_bindings(fgraph)
 
     if raise_unsolved_queries:

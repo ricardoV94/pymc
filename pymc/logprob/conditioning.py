@@ -22,13 +22,14 @@ from pytensor.graph.rewriting.basic import EquilibriumGraphRewriter
 from pytensor.graph.traversal import ancestors, walk
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.random.op import RNGConsumerOp
+from pytensor.tensor.random.type import RandomType
 
 from pymc.logprob.abstract import MeasurableOp
 from pymc.pytensorf import expand_inner_graph
 
 
 class ValuedRV(Op):
-    """Keep an expression and its conditioning value paired during inversion."""
+    """Keep an expression paired with its conditioning value during rewriting."""
 
     def make_node(self, rv, value):
         return Apply(self, [rv, value], [rv.type(name=rv.name)])
@@ -142,10 +143,19 @@ class ConditioningRewriter(EquilibriumGraphRewriter):
                 )
 
     @staticmethod
-    def discard_bindings(fgraph):
+    def discard_bindings(fgraph, *, keep_joint=False):
         for i in reversed(range(len(fgraph.outputs))):
-            if isinstance(fgraph.outputs[i].owner_op, ValuedRV):
-                fgraph.remove_output(i)
+            binding = fgraph.outputs[i]
+            if not isinstance(binding.owner_op, ValuedRV):
+                continue
+            rv, _ = binding.owner.inputs
+            # A joint distribution may need a sibling's value even when
+            # the caller didn't request its logp factor.
+            if keep_joint and isinstance(rv.owner_op, MeasurableOp):
+                siblings = (out for out in rv.owner.outputs if out is not rv)
+                if any(not isinstance(out.type, RandomType) for out in siblings):
+                    continue
+            fgraph.remove_output(i)
 
     def process_node(self, fgraph, node, node_rewriter, enforce_tracks=True):
         inverses = node_rewriter.transform(fgraph, node, enforce_tracks=enforce_tracks)
@@ -176,7 +186,7 @@ class ConditioningRewriter(EquilibriumGraphRewriter):
         return changed
 
     def apply(self, fgraph: FunctionGraph, start_from=None):
-        """Recover values from bindings on the prepared graph and remove the bindings."""
+        """Recover values and retain only bindings needed for joint dispatch."""
         bindings = list(self.conditioning_bindings(fgraph))
         if not bindings:
             return None
@@ -205,4 +215,4 @@ class ConditioningRewriter(EquilibriumGraphRewriter):
                         )
             return profile
         finally:
-            self.discard_bindings(fgraph)
+            self.discard_bindings(fgraph, keep_joint=True)
