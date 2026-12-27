@@ -24,7 +24,7 @@ from pymc.logprob.abstract import (
     get_measure_kind,
     get_support_axes,
 )
-from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.conditioning import has_stochastic_ancestor, inversion_rewriter
 from pymc.logprob.rewriting import (
     query_rewriter,
     register_inversion,
@@ -50,16 +50,12 @@ def inverse_matmul(matrix, value, *, invert_right):
 
 
 @register_inversion("linalg")
-@node_rewriter([_matmul])
-def invert_matmul(fgraph, node):
+@inversion_rewriter([_matmul])
+def invert_matmul(node, value):
     [out] = node.outputs
-    value = ConditioningRewriter.conditioning_value(fgraph, out)
-    if value is None:
-        return None
-
     left, right = node.inputs
-    left_stochastic = ConditioningRewriter.has_stochastic_ancestor([left])
-    right_stochastic = ConditioningRewriter.has_stochastic_ancestor([right])
+    left_stochastic = has_stochastic_ancestor([left])
+    right_stochastic = has_stochastic_ancestor([right])
     if left_stochastic == right_stochastic:
         return None
 

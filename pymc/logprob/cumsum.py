@@ -42,7 +42,7 @@ from pytensor.tensor import TensorVariable
 from pytensor.tensor.extra_ops import CumOp
 
 from pymc.logprob.abstract import LogprobQuery, MeasurableOp, get_measure_kind, get_support_axes
-from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.conditioning import inversion_rewriter
 from pymc.logprob.rewriting import (
     query_rewriter,
     register_inversion,
@@ -60,15 +60,13 @@ def inverse_cumsum(value: TensorVariable, axis: int) -> TensorVariable:
 
 
 @register_inversion("cumsum")
-@node_rewriter([CumOp])
-def invert_cumsum(fgraph, node):
-    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+@inversion_rewriter([CumOp])
+def invert_cumsum(node, value):
     axis = node.op.axis
     [out] = node.outputs
     [inp] = node.inputs
     if (
-        value is None
-        or node.op.mode != "add"
+        node.op.mode != "add"
         or (axis is None and out.ndim != 1)
         or out.dtype != inp.dtype
         or out.ndim != inp.ndim

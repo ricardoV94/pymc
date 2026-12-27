@@ -65,13 +65,22 @@ from pymc.logprob.abstract import (
     get_support_axes,
 )
 from pymc.logprob.censoring import MeasurableRound
-from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.conditioning import (
+    bindings,
+    bound_value,
+    has_stochastic_ancestor,
+    inversion_rewriter,
+)
 from pymc.logprob.rewriting import (
+    joint_query_terms,
     measurable_ir_rewrites_db,
+    query_replacements,
     query_rewriter,
+    register_algebraic,
     register_inversion,
     register_logprob_query,
     register_measurable_ir,
+    rewrite_logprob_queries,
 )
 from pymc.logprob.utils import (
     check_potential_measurability,
@@ -99,16 +108,29 @@ def split_joined_value(op: Join | MakeVector, components, value, *, broadcast_ax
     return pt.split(value, sizes, n_splits=len(components), axis=axis)
 
 
+@register_algebraic("tensor")
+@node_rewriter([LogprobQuery])
+def local_stack_logp(fgraph, node):
+    """Keep values inferred from a dependent stack local to its evaluation point."""
+    expr, value = node.inputs
+    if not isinstance(expr.owner_op, Join | MakeVector) or bound_value(fgraph, expr) is value:
+        return None
+    if not has_shared_measurable_ancestors(expr.owner.inputs):
+        return None
+
+    # In stack([X + Y, X]), the second entry supplies X for the first.
+    return rewrite_logprob_queries(node.outputs, {expr: value}, **fgraph.logprob_kwargs)
+
+
 @register_inversion("tensor")
-@node_rewriter([Join, MakeVector])
-def invert_join(fgraph, node):
-    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
+@inversion_rewriter([Join, MakeVector])
+def invert_join(node, value):
     inputs = node.inputs
-    if value is None or len(set(inputs)) != len(inputs):
+    if len(set(inputs)) != len(inputs):
         return None
 
     parts = split_joined_value(node.op, inputs, value)
-    if ConditioningRewriter.has_stochastic_ancestor(parts):
+    if has_stochastic_ancestor(parts):
         return None
     return dict(zip(inputs, parts, strict=True))
 
@@ -142,7 +164,11 @@ def find_measurable_stacks(fgraph, node):
         return None
 
     components = wrap_deterministic_components(node.inputs)
-    if components is None or has_shared_measurable_ancestors(node.inputs):
+    if components is None:
+        return None
+    # Distinct bound pieces can be scored together by the Split rewrite.
+    pieces = {rv for rv, _ in bindings(fgraph) if isinstance(rv.owner_op, MeasurableSplit)}
+    if has_shared_measurable_ancestors(node.inputs, blockers=pieces):
         return None
 
     measure_kind = get_combined_measure_kind(components)
@@ -182,21 +208,19 @@ def measurable_stack_query(query, expr, value):
 
 
 @register_inversion("tensor")
-@node_rewriter([Split])
-def invert_split(fgraph, node):
-    parts = [ConditioningRewriter.conditioning_value(fgraph, out) for out in node.outputs]
-    if any(part is None for part in parts):
-        return None
+@inversion_rewriter([Split])
+def invert_split(node, *parts):
     inp, sizes = node.inputs
     (sizes,) = resolve_shapes([sizes])
-    if ConditioningRewriter.has_stochastic_ancestor([sizes]):
+    if has_stochastic_ancestor([sizes]):
         return None
     axis = node.op.axis
+    checked = []
     for i, part in enumerate(parts):
         shape = [None] * part.ndim
         shape[axis] = sizes[i]
-        parts[i] = pt.specify_shape(part, shape)
-    return {inp: pt.join(axis, *parts)}
+        checked.append(pt.specify_shape(part, shape))
+    return {inp: pt.join(axis, *checked)}
 
 
 class MeasurableSplit(MeasurableOp, Split):
@@ -241,27 +265,16 @@ def find_measurable_splits(fgraph, node) -> list[TensorVariable] | None:
 @register_logprob_query("tensor")
 @node_rewriter([AbstractLogprobQuery])
 def measurable_split(fgraph, node):
-    expr, _ = node.inputs
-    match expr.owner_op_and_inputs:
-        case MeasurableSplit(supp_axes=()) as op, x, splits_size:
-            pass
-        case MeasurableSplit() as op, x, splits_size if isinstance(node.op, LogprobQuery):
-            pass
-        case _:
-            return None
+    op = node.inputs[0].owner_op
+    if not isinstance(op, MeasurableSplit):
+        return None
+    if op.supp_axes and not isinstance(node.op, LogprobQuery):
+        return None
+    return query_replacements(joint_query_terms(fgraph, node, split_terms, query=node.op))
 
-    client_queries = []
-    for split_output in expr.owner.outputs:
-        queries = [
-            client
-            for client, idx in fgraph.clients[split_output]
-            if idx == 0 and type(client.op) is type(node.op)
-        ]
-        if len(queries) != 1:
-            return None
-        client_queries.extend(queries)
 
-    values = [client.inputs[1] for client in client_queries]
+def split_terms(expr, *values, query):
+    op, x, splits_size = expr.owner_op_and_inputs
     batch_ndim = values[0].ndim - expr.ndim
     # We join the supplied pieces into one value for the original tensor. Every
     # piece must include the Split output's axes and have the same number of
@@ -269,25 +282,22 @@ def measurable_split(fgraph, node):
     if batch_ndim < 0 or any(value.ndim != values[0].ndim for value in values):
         return None
     joined_values = pt.join(batch_ndim + op.axis, *values)
-    joined_query = node.op.with_inferred_result_type(x, joined_values, op.supp_axes)
-    result_axes = node.op.result_axes(x.ndim, op.supp_axes)
+    joined_query = type(query)().with_inferred_result_type(x, joined_values, op.supp_axes)
+    if op.len_splits == 1:
+        return joined_query
+    result_axes = query.result_axes(x.ndim, op.supp_axes)
 
     if op.axis not in result_axes:
         # A complete support-axis split contributes one joint factor. Assign
         # each value a share so summing the factors gives the joint logp.
         weights = splits_size / splits_size.sum()
-        split_queries = [joined_query * weights[i] for i in range(len(client_queries))]
-    else:
-        split_queries = pt.split(
-            joined_query,
-            splits_size,
-            n_splits=op.len_splits,
-            axis=batch_ndim + result_axes.index(op.axis),
-        )
-    return {
-        client_query.outputs[0]: split_query
-        for client_query, split_query in zip(client_queries, split_queries)
-    }
+        return [joined_query * weights[i] for i in range(op.len_splits)]
+    return pt.split(
+        joined_query,
+        splits_size,
+        n_splits=op.len_splits,
+        axis=batch_ndim + result_axes.index(op.axis),
+    )
 
 
 def inverse_dimshuffle(op: DimShuffle, value, *, expanded_axes=()):
@@ -305,25 +315,19 @@ def inverse_dimshuffle(op: DimShuffle, value, *, expanded_axes=()):
 
 
 @register_inversion("tensor")
-@node_rewriter([DimShuffle])
-def invert_dimshuffle(fgraph, node):
-    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
-    if value is None:
-        return None
+@inversion_rewriter([DimShuffle])
+def invert_dimshuffle(node, value):
     [inp] = node.inputs
     return {inp: inverse_dimshuffle(node.op, value)}
 
 
 @register_inversion("tensor")
-@node_rewriter([Reshape])
-def invert_reshape(fgraph, node):
-    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
-    if value is None:
-        return None
+@inversion_rewriter([Reshape])
+def invert_reshape(node, value):
     inp = node.inputs[0]
     [out] = node.outputs
     input_shape, output_shape = resolve_shapes([inp.shape, out.shape])
-    if ConditioningRewriter.has_stochastic_ancestor([input_shape, output_shape]):
+    if has_stochastic_ancestor([input_shape, output_shape]):
         return None
     value = pt.specify_shape(value, tuple(output_shape))
     return {inp: value.reshape(input_shape, ndim=inp.ndim)}
@@ -497,6 +501,14 @@ def find_measurable_broadcast(fgraph, node):
     return [op(rv, *shape)]
 
 
+@register_inversion("tensor")
+@inversion_rewriter([elemwise_of(Cast)])
+def invert_cast(node, value):
+    [inp] = node.inputs
+    if inp.dtype.startswith("float") and value.dtype.startswith("float"):
+        return {inp: pt.cast(value, inp.dtype)}
+
+
 class MeasurableCast(MeasurableElemwise):
     """A placeholder used to specify a log-likelihood for a cast sub-graph."""
 
@@ -655,19 +667,15 @@ def inverse_join_split_dims(expr: TensorVariable, value: TensorVariable) -> Tens
 
 
 @register_inversion("tensor")
-@node_rewriter([JoinDims, SplitDims])
-def invert_join_split_dims(fgraph, node):
+@inversion_rewriter([JoinDims, SplitDims])
+def invert_join_split_dims(node, value):
     [out] = node.outputs
-    value = ConditioningRewriter.conditioning_value(fgraph, out)
-    if value is None:
-        return None
-
     if isinstance(node.op, SplitDims):
         [shape] = resolve_shapes([out.shape])
         value = pt.specify_shape(value, tuple(shape))
 
     inverse = inverse_join_split_dims(out, value)
-    if ConditioningRewriter.has_stochastic_ancestor([inverse]):
+    if has_stochastic_ancestor([inverse]):
         return None
     return {node.inputs[0]: inverse}
 

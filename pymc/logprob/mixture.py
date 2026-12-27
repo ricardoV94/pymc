@@ -63,6 +63,7 @@ from pytensor.tensor.type import TensorType
 from pytensor.tensor.variable import TensorVariable
 
 from pymc.logprob.abstract import (
+    AbstractLogprobQuery,
     LogprobQuery,
     MeasurableElemwise,
     MeasurableOp,
@@ -71,11 +72,14 @@ from pymc.logprob.abstract import (
     get_measure_kind,
     get_support_axes,
 )
+from pymc.logprob.conditioning import bindings, bound_value, has_stochastic_ancestor
 from pymc.logprob.rewriting import (
     local_lift_DiracDelta,
     query_rewriter,
+    register_algebraic,
     register_logprob_query,
     register_measurable_ir,
+    rewrite_logprob_queries,
     subtensor_ops,
 )
 from pymc.logprob.utils import (
@@ -83,6 +87,7 @@ from pymc.logprob.utils import (
     check_potential_measurability,
     filter_measurable_variables,
     has_shared_measurable_ancestors,
+    measurable_inputs,
     wrap_deterministic_components,
 )
 
@@ -433,6 +438,58 @@ def find_measurable_switch_mixture(fgraph, node):
     measure_kind = true_kind if true_kind == false_kind else MeasureKind.MIXED
     op = MeasurableSwitchMixture(supp_axes=supp_axes, measure_kind=measure_kind)
     return [op(cond, *branches)]
+
+
+@register_algebraic("mixture")
+@node_rewriter([IfElse])
+def invert_ifelse(fgraph, node):
+    """Recover the same draws in both arms of an observed conditional."""
+    cond, *branches = node.inputs
+    if any(bound_value(fgraph, out) is None for out in node.outputs) or has_stochastic_ancestor(
+        [cond]
+    ):
+        return None
+
+    draws = list(measurable_inputs(node.outputs))
+    if not draws:
+        return None
+    # Include equations on these draws, such as X + Y alongside ifelse(g, X, Y).
+    # Leave downstream distributions and equations involving other draws outside.
+    known = {
+        rv: value
+        for rv, value in bindings(fgraph)
+        if (inputs := set(measurable_inputs([rv]))) and inputs.issubset(draws)
+    }
+    if not all(out in known for out in node.outputs):
+        return None
+    queries = [
+        q
+        for rv in (*known, *draws)
+        for q, i in fgraph.clients[rv]
+        if i == 0 and isinstance(q.op, AbstractLogprobQuery)
+    ]
+
+    def solve(branch):
+        selected = dict(zip(node.outputs, branch, strict=True))
+        values = {selected.get(rv, rv): value for rv, value in known.items()}
+        if len(values) != len(known) or not set(draws).issubset(measurable_inputs(values)):
+            return None
+        requests = []
+        for query in queries:
+            rv, value = query.inputs
+            requests.append(query.op(selected.get(rv, rv), value))
+        # Bare outputs let the ordinary conditioning pass return recovered values.
+        return rewrite_logprob_queries([*draws, *requests], values, **fgraph.logprob_kwargs)
+
+    try:
+        left = solve(branches[: node.op.n_outs])
+        right = solve(branches[node.op.n_outs :])
+    except NotImplementedError:
+        return None
+    if left is None or right is None or has_stochastic_ancestor([*left, *right]):
+        return None
+    targets = [*draws, *(q.outputs[0] for q in queries)]
+    return dict(zip(targets, ifelse(cond, left, right), strict=True))
 
 
 class MeasurableIfElse(MeasurableOp, IfElse):

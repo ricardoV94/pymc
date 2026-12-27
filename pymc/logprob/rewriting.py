@@ -84,7 +84,13 @@ from pymc.logprob.abstract import (
     _logcdf_helper,
     _logprob_helper,
 )
-from pymc.logprob.conditioning import ConditioningRewriter, valued_rv
+from pymc.logprob.conditioning import (
+    ConditioningRewriter,
+    binding,
+    bound_value,
+    discard_bindings,
+    seed_conditioning,
+)
 from pymc.logprob.utils import DiracDelta
 
 inc_subtensor_ops = (IncSubtensor, AdvancedIncSubtensor)
@@ -124,11 +130,6 @@ def local_lift_DiracDelta(fgraph, node):
 
 logprob_rewrites_basic_query = RewriteDatabaseQuery(include=["basic"])
 logprob_rewrites_cleanup_query = RewriteDatabaseQuery(include=["cleanup"])
-
-
-def is_query_target(edge):
-    client, idx = edge
-    return idx == 0 and isinstance(client.op, AbstractLogprobQuery)
 
 
 def logprob_rewrite_failure(exc, pipeline, rewriter):
@@ -194,9 +195,7 @@ algebraic_rewrites_db = EquilibriumDB()
 logprob_rewrites_db.register("algebraic_rewrites", algebraic_rewrites_db, "basic", position=1.1)
 register_algebraic = partial(_register_logprob_rewrite, algebraic_rewrites_db)
 
-inversion_rewrites_db = EquilibriumDB(
-    eq_rewriter_class=partial(ConditioningRewriter, is_protected_edge=is_query_target)
-)
+inversion_rewrites_db = EquilibriumDB(eq_rewriter_class=ConditioningRewriter)
 logprob_rewrites_db.register("conditioning_inversion", inversion_rewrites_db, "basic", position=1.2)
 register_inversion = partial(_register_logprob_rewrite, inversion_rewrites_db)
 
@@ -290,52 +289,50 @@ logprob_rewrites_db.register(
 )
 
 
-def logprob_terms(fgraph, node):
-    """Resolve a logp query together with any others for the same joint distribution."""
-    rv, value = node.inputs
-    outputs = [out for out in rv.owner.outputs if not isinstance(out.type, RandomType)]
-    if len(outputs) <= 1:
-        return {node: _logprob_helper(rv, value, **fgraph.logprob_kwargs)}
-
-    queries = []
-    values = []
-    one_query_per_rv = True
-    for i, out in enumerate(outputs):
-        binding = ConditioningRewriter.conditioning_binding(fgraph, out)
-        values.append(binding.inputs[1] if binding is not None else None)
-        clients = [
-            client
-            for client, index in fgraph.clients[out]
-            if index == 0 and isinstance(client.op, LogprobQuery)
+def joint_query_input(fgraph, rv, node):
+    """Return a value for this RV and the queries answered at that value."""
+    target, value = node.inputs
+    if isinstance(node.op, LogprobQuery):
+        if rv is target:
+            return value, [node]
+        known = bound_value(fgraph, rv)
+        if known is None or value is not bound_value(fgraph, target):
+            return known, []
+        # Queries at the same bound point can share one density calculation.
+        return known, [
+            q
+            for q, i in fgraph.clients[rv]
+            if i == 0 and isinstance(q.op, LogprobQuery) and q.inputs[1] is known
         ]
-        if len(clients) != 1:
-            one_query_per_rv = False
-        queries.extend((query, i) for query in clients)
 
-    # One query per RV can supply missing values. Multiple inverse branches
-    # cannot be paired by their order in the graph.
-    if one_query_per_rv:
-        for query, i in queries:
-            if values[i] is None:
-                values[i] = query.inputs[1]
+    # Split can join complete sets of CDF thresholds or quantile probabilities.
+    queries = [q for q, i in fgraph.clients[rv] if i == 0 and type(q.op) is type(node.op)]
+    if len(queries) != 1:
+        return None, []
+    return queries[0].inputs[1], queries
 
-    # Only the queried RV can differ from its conditioning value.
-    terms = {}
-    cache = {}
-    for query, i in queries:
-        value = query.inputs[1]
-        override = None if value is values[i] else (i, value)
-        if override not in cache:
-            point = values.copy()
-            point[i] = value
-            if None in point:
-                return None
-            factors = _logprob_helper(outputs[0], *point, **fgraph.logprob_kwargs)
-            if not isinstance(factors, tuple | list) or len(factors) != len(outputs):
-                return None
-            cache[override] = factors
-        terms[query] = cache[override][i]
-    return terms
+
+def joint_query_terms(fgraph, node, rule, **kwargs):
+    """Call a probability rule with all the values it needs, in RV order."""
+    rv, value = node.inputs
+    rvs = [out for out in rv.owner.outputs if not isinstance(out.type, RandomType)]
+    if len(rvs) == 1:
+        term = rule(rv, value, **kwargs)
+        return None if term is None else {node: term}
+
+    requests = {}
+    values = []
+    for i, out in enumerate(rvs):
+        point, queries = joint_query_input(fgraph, out, node)
+        if point is None:
+            return None
+        values.append(point)
+        requests.update(dict.fromkeys(queries, i))
+
+    factors = rule(rvs[0], *values, **kwargs)
+    if not isinstance(factors, tuple | list) or len(factors) != len(rvs):
+        return None
+    return {query: factors[i] for query, i in requests.items()}
 
 
 @register_final_ir()
@@ -348,9 +345,7 @@ def materialize_rv_queries(fgraph, node):
     try:
         match node.op:
             case LogprobQuery():
-                terms = logprob_terms(fgraph, node)
-                if terms is None:
-                    return None
+                terms = joint_query_terms(fgraph, node, _logprob_helper, **fgraph.logprob_kwargs)
             case LogCDFQuery():
                 terms = {node: _logcdf_helper(rv, value)}
             case LogCCDFQuery():
@@ -362,6 +357,13 @@ def materialize_rv_queries(fgraph, node):
     except NotImplementedError:
         return None
 
+    return query_replacements(terms)
+
+
+def query_replacements(terms):
+    """Match the type promised by each query before replacing its result."""
+    if terms is None:
+        return None
     replacements = {}
     for query, term in terms.items():
         if isinstance(term, tuple | list):
@@ -392,8 +394,6 @@ def rewrite_logprob_queries(
 ) -> list[Variable]:
     """Rewrite probability queries and restore their supplied value graphs."""
     query_nodes = [var.owner for var in queries if isinstance(var.owner_op, AbstractLogprobQuery)]
-    # Temporary outputs carry each observation through normalization and inversion.
-    outputs = [*queries, *(valued_rv(rv, value) for rv, value in rv_values.items())]
     cloned_values = {}
     for value in rv_values.values():
         if value in cloned_values:
@@ -406,6 +406,7 @@ def rewrite_logprob_queries(
         if value not in cloned_values:
             cloned_values[value] = value.clone()
     memo = cloned_values.copy()
+    outputs = [*queries, *(binding(rv, value) for rv, value in rv_values.items())]
     inputs = [
         var
         for var in ancestors(outputs, blockers=cloned_values)
@@ -416,12 +417,9 @@ def rewrite_logprob_queries(
     if ir_rewriter is None:
         ir_rewriter = logprob_rewrites_db.query(logprob_rewrites_basic_query)
 
-    if rv_values:
-        ConditioningRewriter.seed_conditioning(fgraph, is_query_target)
+    seed_conditioning(fgraph)
     ir_rewriter.rewrite(fgraph)
-    if rv_values:
-        # Drop joint values and any bindings left by a custom rewriter.
-        ConditioningRewriter.discard_bindings(fgraph)
+    discard_bindings(fgraph)
 
     if raise_unsolved_queries:
         for node in fgraph.toposort():

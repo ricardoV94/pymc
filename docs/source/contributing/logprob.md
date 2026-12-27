@@ -49,7 +49,7 @@ np.testing.assert_allclose(
 
 Two kinds of information travel through the graph.
 
-* A **conditioning binding** says that an expression has a known value.
+* A **binding** pairs an expression with its known value.
   Other expressions that depend on it can use that value. Recovering $X$
   from $Y$ gives us a binding for $X$ without adding a third density term.
 * A **query** asks for a particular probability calculation at a point.
@@ -62,9 +62,9 @@ Two kinds of information travel through the graph.
 * `pm.logp`, `pm.logcdf`, `pm.logccdf` and `pm.icdf` first try the registered
   distribution method. If it raises `NotImplementedError`, `_infer_probability`
   in `basic.py` builds a query. Only the logp fallback also supplies a
-  conditioning binding.
-* `conditional_logp(rv_values)` builds all the logp queries together and
-  supplies the same mapping for conditioning. Its result is keyed by the
+  value to condition on.
+* `conditional_logp(rv_values)` requests the factors of one joint density
+  and supplies the same mapping for conditioning. Its result is keyed by the
   **value variables**. An unspecified random ancestor can remain in a
   conditional graph. PyMC warns about this by default.
 * `Model.logp` calls `transformed_conditional_logp` for the requested random
@@ -77,31 +77,47 @@ Two kinds of information travel through the graph.
 `rewrite_logprob_queries` in `rewriting.py` creates a PyTensor `FunctionGraph`.
 It temporarily replaces supplied value expressions with input variables and
 restores the original expressions after rewriting. Each query is an output.
-Temporary `ValuedRV` outputs keep the conditioning bindings reachable.
+A temporary `Binding(rv, value)` graph output records each known value.
+It contributes no logp and leaves the original expression available to queries.
 
 ### 1. Substitute observations and recover inputs
 
-`ConditioningRewriter.seed_conditioning` substitutes values at consumer inputs.
+`seed_conditioning` substitutes values at consumer inputs.
 It protects the expression being queried. Replacing the first input of
 `LogprobQuery(y, y_value)` with `y_value` would erase the distribution we
 need to score.
 
 Early rewrites, canonicalization and the algebraic rewrites put expressions
 in forms the inversion rules recognize. For example, subtraction can become
-addition with a negated input. Inversion rules registered with
-`register_inversion` then recover further bindings.
+addition with a negated input. The conditioning pass then applies local
+inversion rules until they recover no further values.
 
 In the example, `invert_elemwise` in `transforms.py` recovers
 `x = log(y_value)`. The conditioning pass substitutes this value into the mean
 of `z`. It preserves the input of the exponential that established the
 inverse, so the query for `y` can still reach the original normal draw.
-The pass retains bindings only for Ops that are already measurable and
-have multiple non-RNG outputs. A joint distribution can need a sibling's
-value even when the caller requests only one factor.
+
+An inversion rule takes a node and the known values of its outputs. It
+returns a mapping from inputs to recovered values. For example, the
+rule for a dimension shuffle in `tensor.py` undoes the permutation.
+
+```python
+@register_inversion("tensor")
+@inversion_rewriter([DimShuffle])
+def invert_dimshuffle(node, value):
+    [inp] = node.inputs
+    return {inp: inverse_dimshuffle(node.op, value)}
+```
 
 An inverse must determine a compatible value. Observing $|X|$ alone, for
 example, leaves the sign unknown. A density rule may sum over inverse
 branches even when a conditioning rule cannot recover a unique input.
+
+An `IfElse` can determine different values in each branch. Suppose we
+observe `ifelse(g, x, y) = a` and `x + y = b`. The true branch gives
+`x = a` and the false branch gives `x = b - a`. The rewrite runs the
+same inference in a temporary graph for each branch. A downstream
+distribution can then use `ifelse(g, a, b - a)` for `x`.
 
 ### 2. Identify measurable expressions
 
@@ -155,25 +171,17 @@ when the rule needs other graph clients or must replace several outputs.
 
 ### 4. Coordinate outputs and call the distribution
 
-When several requested expressions share a producer, their queries may
-reach it at different times. Suppose `a` and `b` are outputs of one Op and
-the observations are `exp(a) = u` and `b + 1 = v`. The two rewrite paths
-must meet at that Op with values `log(u)` and `v - 1`. Calling its joint
-logp as soon as the first query arrives could miss the second value.
+When an Op produces several random variables, its logp can require all
+their values. A query supplies the value for the variable it asks about.
+The other values come from bindings. Suppose we know
+`a = 2` and `b = -3`. Asking for the logp of `a` at 5 evaluates the joint
+logp at `(5, -3)` and returns the factor for `a`. A separate query for
+`b` at 7 uses `(2, 7)`. Neither query changes what we condition on.
 
-A logp query specifies where to evaluate a density. It doesn't change
-what we condition on. Suppose we know `a = 2` and `b = -3`. If a rewrite
-asks for the logp of `a` at 5, PyMC evaluates the joint logp at `(5, -3)`
-and returns the factor for `a`. Other expressions that depend on `a`
-still use 2.
-
-`measurable_split` in `tensor.py` runs earlier, while queries are still
-moving through transforms. It waits for one query of the same kind per
-piece, joins their values and queries the original tensor once. At that
-stage, a missing query could still arrive through a transform. To avoid
-building the joint logp twice, the rule leaves subset requests unresolved
-even when all values are known. `scan.py` has separate rules for recurrent
-outputs and their initial states.
+The same rule applies to split tensors. To score one piece,
+`measurable_split` joins its requested value with the known values of
+the other pieces and queries the original tensor. `scan.py` has separate
+rules for recurrent outputs and their initial states.
 
 :::{note} Selecting a factor from a joint distribution
 For a partially observed Dirichlet row, `PartialObservedRV` exposes the
@@ -193,7 +201,7 @@ joint densities. Pairing the query for $b$ with an arbitrary sign would
 give the wrong result. By default unresolved queries raise
 `NotImplementedError`.
 
-### 5. Return to the model's value coordinates
+### 5. Account for the model's value transforms
 
 The model may use an unconstrained value variable for sampling. Before
 query construction, `transformed_conditional_logp` applies each value

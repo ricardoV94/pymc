@@ -558,17 +558,10 @@ class TestMeasurableSplit:
             scipy_dirichlet_logpdf(np.concatenate(x_parts_test, axis=1), alpha),
         )
 
-    @pytest.mark.xfail(
-        raises=NotImplementedError,
-        strict=True,
-        reason="Split waits for all queries so transformed pieces share one joint logp",
-    )
     def test_one_factor_with_all_split_values_known(self):
         x, y = pt.split(pt.random.normal(size=2), splits_size=[1, 1])
         exp_x = pt.exp(x)
         value = exp_x.type()
-        # A known sibling may still have a query coming through a transform.
-        # Supporting subsets would require distinguishing that case from this one.
         [term] = transformed_conditional_logp(
             [exp_x],
             rvs_to_values={exp_x: value, y: pt.zeros(1)},

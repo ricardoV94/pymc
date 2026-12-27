@@ -54,7 +54,6 @@ from pytensor.tensor.subtensor import (
     as_index_literal,
     indices_from_subtensor,
 )
-from pytensor.tensor.type import TensorType
 from pytensor.tensor.variable import TensorVariable
 
 from pymc.logprob.abstract import (
@@ -66,8 +65,10 @@ from pymc.logprob.abstract import (
 )
 from pymc.logprob.basic import conditional_logp
 from pymc.logprob.rewriting import (
+    joint_query_input,
     logprob_rewrites_basic_query,
     logprob_rewrites_db,
+    query_replacements,
     register_final_ir,
     register_measurable_ir,
 )
@@ -428,7 +429,7 @@ def materialize_scan_queries(fgraph, node):
     recurrence = scan_recurrence(scan_node)
     sequence_outputs = (*recurrence, *op.outer_nitsot_outs(scan_node.outputs))
     values = {}
-    queries = []
+    queries = {}
     initial_checks = {}
     for out in sequence_outputs:
         candidates = [out]
@@ -440,19 +441,17 @@ def materialize_scan_queries(fgraph, node):
                 and isinstance(client.op, Subtensor)
                 and scan_tail_source(client.outputs[0]) is out
             )
-        clients = [
-            client
-            for candidate in candidates
-            for client, index in fgraph.clients[candidate]
-            if index == 0 and isinstance(client.op, LogprobQuery)
-        ]
-        if not clients:
+        points = []
+        for rv in candidates:
+            value, clients = joint_query_input(fgraph, rv, node)
+            if value is not None:
+                points.append((rv, value, clients))
+        if not points:
             continue
-        if len(clients) != 1:
+        if len(points) != 1:
             return None
 
-        query = clients[0]
-        rv, value = query.inputs
+        [(rv, value, clients)] = points
         # The logp Scan reads axis 0 as time and passes the remaining axes to one step.
         # An extra leading batch axis would be read as time.
         if value.ndim != rv.ndim:
@@ -468,11 +467,13 @@ def materialize_scan_queries(fgraph, node):
                 if axes is None or check_potential_measurability([initial]):
                     return None
                 initial_matches = pt.eq(value[:n_initial], initial).all(axis=axes)
-                initial_checks[query] = pt.where(initial_matches, 0.0, -np.inf)
+                initial_checks.update(
+                    dict.fromkeys(clients, pt.where(initial_matches, 0.0, -np.inf))
+                )
                 value = value[n_initial:]
             value = pt.concatenate([initial, value], axis=0)
 
-        queries.append(query)
+        queries.update(dict.fromkeys(clients, len(values)))
         values[out] = value
 
     if node not in queries:
@@ -482,7 +483,7 @@ def materialize_scan_queries(fgraph, node):
     scan_args = ScanArgs.from_node(scan_node, clone=True)
 
     def inner_logps(inner_values):
-        if len(inner_values) != len(queries):
+        if len(inner_values) != len(values):
             raise NotImplementedError("Multiple Scan queries on the same inner output")
         return conditional_logp(inner_values, warn_rvs=False).values()
 
@@ -491,10 +492,10 @@ def materialize_scan_queries(fgraph, node):
     except NotImplementedError:
         return None
 
-    n_queries = len(queries)
     logp_outputs, _ = construct_scan(logp_args, mode=op.mode)
     logp_node = logp_outputs[0].owner
-    factors = logp_node.op.outer_nitsot_outs(logp_outputs)[-n_queries:]
+    all_factors = logp_node.op.outer_nitsot_outs(logp_outputs)[-len(values) :]
+    factors = [all_factors[i] for i in queries.values()]
     # Keep only the outputs and recurrent state needed by the requested factors.
     logp_graph = FunctionGraph(outputs=factors, clone=False)
     if pruned := scan_remove_unused.transform(logp_graph, logp_node):
@@ -502,15 +503,12 @@ def materialize_scan_queries(fgraph, node):
     if check_potential_measurability(factors[0].owner.op.inner_outputs):
         return None
 
-    replacements = {}
+    terms = {}
     for query, term in zip(queries, factors, strict=True):
         if query in initial_checks:
             term = pt.concatenate([initial_checks[query].astype(term.dtype), term], axis=0)
-        [output] = query.outputs
-        if isinstance(query.op.result_type, TensorType):
-            term = output.type.filter_variable(term.astype(output.dtype))
-        replacements[output] = term
-    return replacements
+        terms[query] = term
+    return query_replacements(terms)
 
 
 # Add scan canonicalizations that aren't in the canonicalization DB

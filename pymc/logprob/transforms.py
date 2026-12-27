@@ -132,7 +132,7 @@ from pymc.logprob.abstract import (
     logccdf_query,
     logcdf_query,
 )
-from pymc.logprob.conditioning import ConditioningRewriter
+from pymc.logprob.conditioning import has_stochastic_ancestor, inversion_rewriter
 from pymc.logprob.rewriting import (
     query_rewriter,
     register_algebraic,
@@ -183,21 +183,23 @@ class Transform(abc.ABC):
         return f"{self.__class__.__name__}"
 
 
-@register_inversion("transforms")
-@node_rewriter([Elemwise])
-def invert_elemwise(fgraph, node):
-    scalar_op = node.op.scalar_op
-    if not isinstance(scalar_op, Add | Mul | Exp | Log | Pow):
+def power_transform(exponent):
+    """Return the transform for a nonzero constant exponent."""
+    try:
+        power = pt.get_underlying_scalar_constant_value(exponent).item()
+    except NotScalarConstantError:
         return None
-    value = ConditioningRewriter.conditioning_value(fgraph, node.outputs[0])
-    if value is None:
-        return None
+    return PowerTransform(power) if power != 0 else None
 
-    stochastic_indices = [
-        i
-        for i, inp in enumerate(node.inputs)
-        if ConditioningRewriter.has_stochastic_ancestor([inp])
-    ]
+
+@register_inversion("transforms")
+@inversion_rewriter([Elemwise])
+def invert_elemwise(node, value):
+    scalar_op = node.op.scalar_op
+    transform = _ELEMWISE_TRANSFORMS.get(type(scalar_op))
+    if transform is None and not isinstance(scalar_op, Add | Mul | Pow):
+        return None
+    stochastic_indices = [i for i, inp in enumerate(node.inputs) if has_stochastic_ancestor([inp])]
     if len(stochastic_indices) != 1:
         return None
     [idx] = stochastic_indices
@@ -209,23 +211,21 @@ def invert_elemwise(fgraph, node):
     match scalar_op:
         case Add():
             inv = LocTransform(variadic_add).backward(value, *others)
-        case Exp():
-            inv = ExpTransform().backward(value)
-        case Log():
-            inv = LogTransform().backward(value)
         case Pow() if idx == 0 and inp.dtype.startswith("float"):
-            try:
-                if pt.get_underlying_scalar_constant_value(others[0]) != -1:
-                    return None
-            except NotScalarConstantError:
+            power = power_transform(others[0])
+            if power is None:
                 return None
-            inv = PowerTransform(-1).backward(value)
+            inv = power.backward(value)
         case Mul() if find_negated_var(node.outputs[0]) is inp:
             inv = -value
         case Mul() if inp.dtype.startswith("float"):
             inv = ScaleTransform(variadic_mul).backward(value, *others)
+        case _ if transform is not None:
+            inv = transform().backward(value)
         case _:
             return None
+    if isinstance(inv, tuple):
+        return None
     return {inp: inv}
 
 
@@ -367,11 +367,11 @@ def special_exp_to_exp(fgraph, node):
         return [pt.reciprocal(1 + pt.exp(-inp))]
 
 
-@register_measurable_ir("transform")
+@register_algebraic("transform")
 @node_rewriter([sqr, sqrt])
 def measurable_sqrt_sqr_to_power(fgraph, node):
-    """Convert square root or square of `MeasurableVariable`s to power form."""
-    if not filter_measurable_variables(node.inputs):
+    """Express square roots and squares as powers before inversion."""
+    if not check_potential_measurability(node.inputs):
         return None
 
     [inp] = node.inputs
@@ -470,16 +470,10 @@ def find_measurable_transforms(fgraph: FunctionGraph, node: Apply) -> list[Varia
         # We only allow for the base to be measurable
         if measurable_input is not node.inputs[0]:
             return None
-        try:
-            (power,) = other_inputs
-            power = pt.get_underlying_scalar_constant_value(power).item()
-        # Power needs to be a constant, if not then proceed to the other case power(base, rv)
-        except NotScalarConstantError:
+        transform = power_transform(other_inputs[0])
+        if transform is None:
             return None
-        if power == 0:
-            return None
-        transform_inputs = (measurable_input, power)
-        transform = PowerTransform(power=power)
+        transform_inputs = (measurable_input, transform.power)
     elif isinstance(scalar_op, Add):
         transform_inputs = (measurable_input, variadic_add(*other_inputs))
         transform = LocTransform(

@@ -154,11 +154,11 @@ def filter_measurable_variables(inputs):
     ]
 
 
-def has_shared_measurable_ancestors(components):
+def has_shared_measurable_ancestors(components, *, blockers=()):
     """Check whether multiple components depend on the same measurable tensor."""
     seen = set()
     for component in components:
-        for var in ancestors([component]):
+        for var in ancestors([component], blockers=blockers):
             if isinstance(var, TensorVariable) and isinstance(var.owner_op, MeasurableOp):
                 if var in seen:
                     return True
@@ -166,13 +166,19 @@ def has_shared_measurable_ancestors(components):
     return False
 
 
-def check_potential_measurability(inputs: Iterable[TensorVariable]) -> bool:
+def measurable_inputs(inputs):
+    """Find the first measurable variables along each path through a tensor expression."""
+
     def expand_fn(var):
         if var.owner and not isinstance(var.owner.op, MeasurableOp):
             return var.owner.inputs
         return []
 
-    return any(isinstance(var.owner_op, MeasurableOp) for var in walk(inputs, expand_fn, False))
+    return (var for var in walk(inputs, expand_fn, False) if isinstance(var.owner_op, MeasurableOp))
+
+
+def check_potential_measurability(inputs: Iterable[TensorVariable]) -> bool:
+    return next(measurable_inputs(inputs), None) is not None
 
 
 class ParameterValueError(ValueError):
