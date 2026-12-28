@@ -56,9 +56,8 @@ first. We use this inverse for two different purposes.
 
 **Inverting for a query.** To score `S` at `[s, t]`, use `X = t` and
 `Z = s - t` within that calculation. The absolute Jacobian determinant is
-one, so the terms in stack order are `[lp(Z, s - t), lp(X, t)]`. We
-recover `X` first but return its term second. We can derive this expression
-symbolically before anyone supplies a point.
+one, so the stack has one joint logp, `lp(Z, s - t) + lp(X, t)`. We can
+derive this expression symbolically before anyone supplies a point.
 
 **Inverting for consumers of the recovered draws.** Observing `S = [3, 1]`
 gives `X = 1` and `Z = 2`. Neither `C` nor `D` takes `S` as an input, yet
@@ -90,6 +89,21 @@ For example, if we observe `T = exp(S)` at `t`, inversion expresses
 we substitute `u` for `t_` in the finished logp of `T` alone. The logp
 of `C` still uses `t`. This works even when the query for `S` only
 appears after inversion.
+
+### Where did the conditioning value come from?
+
+After inversion these two stacks can both look like independent draws.
+The source of the recovered value determines which queries are valid.
+
+| Stack | What determines `X`? | Logp | Componentwise logCDF |
+|---|---|---|---|
+| `stack([X + Y, X + Z])` | A separate observation `exp(X) = w` | Two terms given `X = log(w)` | Valid |
+| `stack([X + Z, X])` | The second entry of the stack | One joint term | Declined |
+
+The stack keeps its binding through recognition. If an entry uses the
+stack's value through another entry, the stack axis belongs to the event,
+as it does for a cumulative sum. A nested stack may use its own slice
+without coupling it to the other entries.
 
 When the entries still depend on each other, the stack itself tells them
 that all their values will be available together. For example, `X + Z`

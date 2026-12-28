@@ -44,7 +44,7 @@ from pytensor.graph.basic import AtomicVariable
 from pytensor.graph.fg import FunctionGraph
 from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting.basic import node_rewriter
-from pytensor.graph.traversal import graph_inputs
+from pytensor.graph.traversal import ancestors, graph_inputs
 from pytensor.scalar.basic import Cast
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.basic import Alloc, Join, MakeVector, ScalarFromTensor, Split
@@ -74,6 +74,7 @@ from pymc.logprob.censoring import MeasurableRound
 from pymc.logprob.conditioning import (
     binding,
     bindings,
+    bound_value,
     has_stochastic_ancestor,
     inversion_rewriter,
 )
@@ -132,21 +133,23 @@ def invert_join(node, value):
 class MeasurableMakeVector(MeasurableOp, MakeVector):
     """A MakeVector with measurable scalar components."""
 
-    __props__ = (*MakeVector.__props__, "measure_kind")
-    supp_axes = ()
+    __props__ = (*MakeVector.__props__, "joint", "measure_kind")
 
-    def __init__(self, dtype, *, measure_kind):
+    def __init__(self, dtype, *, joint, measure_kind):
         super().__init__(dtype)
+        self.joint = joint
+        self.supp_axes = (0,) if joint else ()
         self.measure_kind = measure_kind
 
 
 class MeasurableJoin(MeasurableOp, Join):
     """A Join with measurable components."""
 
-    __props__ = (*Join.__props__, "supp_axes", "measure_kind")
+    __props__ = (*Join.__props__, "supp_axes", "joint", "measure_kind")
 
-    def __init__(self, axis, *, supp_axes, measure_kind):
+    def __init__(self, axis, *, supp_axes, joint, measure_kind):
         super().__init__(axis)
+        self.joint = joint
         self.supp_axes = supp_axes
         self.measure_kind = measure_kind
 
@@ -165,35 +168,53 @@ def find_measurable_stacks(fgraph, node):
     if has_shared_measurable_ancestors(node.inputs, blockers=pieces):
         return None
 
+    # In stack([X, X + Z]), inversion leaves stack([X, s[0] + Z]).
+    # Look for uses of another entry's value. A nested stack can legitimately
+    # use its own slice of s without depending on the other entries.
+    value = bound_value(fgraph, node.outputs[0])
+    joint = value is not None and any(
+        value in ancestors([inp], blockers=[bound_value(fgraph, inp)]) for inp in node.inputs
+    )
     measure_kind = get_combined_measure_kind(components)
 
     if isinstance(node.op, MakeVector):
-        return [MeasurableMakeVector(node.op.dtype, measure_kind=measure_kind)(*components)]
+        return [
+            MeasurableMakeVector(node.op.dtype, joint=joint, measure_kind=measure_kind)(*components)
+        ]
 
+    axis = node.op.axis
     input_supp_axes = {get_support_axes(var) for var in components}
-    if len(input_supp_axes) != 1 or None in input_supp_axes:
+    if None in input_supp_axes:
         return None
-    (supp_axes,) = input_supp_axes
-    return [
-        MeasurableJoin(node.op.axis, supp_axes=supp_axes, measure_kind=measure_kind)(*components)
-    ]
+    # A batch of independent components must agree on the role of the join axis.
+    if not joint and len({axis in axes for axes in input_supp_axes}) > 1:
+        return None
+    supp_axes = set().union(*input_supp_axes)
+    if joint:
+        supp_axes.add(axis)
+    op = MeasurableJoin(
+        axis, supp_axes=tuple(sorted(supp_axes)), joint=joint, measure_kind=measure_kind
+    )
+    return [op(*components)]
 
 
 @register_logprob_query("tensor")
 @query_rewriter(MeasurableJoin | MeasurableMakeVector, LogprobQuery, LogCDFQuery)
 def measurable_stack_query(query, expr, value):
     op, *components = expr.owner_op_and_inputs
+    if op.joint and not isinstance(query, LogprobQuery):
+        return None
     value = pt.atleast_Nd(value, n=expr.ndim)
     batch_ndim = value.ndim - expr.ndim
     broadcast_axis = isinstance(op, MeasurableJoin) and op.axis not in op.supp_axes
     values = split_joined_value(op, components, value, broadcast_axis=broadcast_axis)
 
     results = [
-        query.with_inferred_result_type(component, part, op.supp_axes)
+        query.for_component(component, part, op.supp_axes)
         for component, part in zip(components, values, strict=True)
     ]
     if isinstance(op, MeasurableMakeVector):
-        return pt.stack(results, axis=-1)
+        return pt.add(*results) if op.joint else pt.stack(results, axis=-1)
 
     result_axes = query.result_axes(expr.ndim, op.supp_axes)
     if op.axis in result_axes:

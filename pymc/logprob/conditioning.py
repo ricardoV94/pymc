@@ -20,11 +20,8 @@ from functools import wraps
 from pytensor.graph import Apply, Op, Variable
 from pytensor.graph.rewriting.basic import EquilibriumGraphRewriter, node_rewriter
 from pytensor.graph.traversal import ancestors, walk
-from pytensor.scan.op import Scan
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.random.op import RNGConsumerOp
-from pytensor.tensor.random.type import RandomType
-from pytensor.tensor.subtensor import Subtensor
 from pytensor.tensor.type_other import none_type_t
 
 from pymc.logprob.abstract import AbstractLogprobQuery, MeasurableOp
@@ -84,19 +81,10 @@ def bound_value(fgraph, var):
     return value
 
 
-def discard_bindings(fgraph, *, keep_joint=False):
+def discard_bindings(fgraph):
     for i in reversed(range(len(fgraph.outputs))):
-        out = fgraph.outputs[i]
-        if not isinstance(out.owner_op, Binding):
-            continue
-        rv, _ = out.owner.inputs
-        if keep_joint and rv.owner:
-            if any(x is not rv and not isinstance(x.type, RandomType) for x in rv.owner.outputs):
-                continue
-            # Recurrent Scan sequences are usually bound after slicing off the initial state.
-            if isinstance(rv.owner_op, Subtensor) and isinstance(rv.owner.inputs[0].owner_op, Scan):
-                continue
-        fgraph.remove_output(i)
+        if isinstance(fgraph.outputs[i].owner_op, Binding):
+            fgraph.remove_output(i)
 
 
 def substitute(fgraph, var, value, *, reason, source=None):
@@ -175,5 +163,4 @@ class ConditioningRewriter(EquilibriumGraphRewriter):
                             f"Overlapping conditioning values determine {var}"
                         )
 
-        discard_bindings(fgraph, keep_joint=True)
         return profile

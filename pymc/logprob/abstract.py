@@ -326,6 +326,18 @@ class AbstractLogprobQuery(Op):
         """Build a query with a concrete result type from the known support axes."""
         return type(self)(self.infer_result_type(expr, value, supp_axes))(expr, value)
 
+    def for_component(self, component, value, output_supp_axes):
+        """Sum over batch axes that become part of the enclosing event."""
+        supp_axes = get_support_axes(component)
+        result = self.with_inferred_result_type(component, value, supp_axes)
+        batch_ndim = max(value.ndim - component.ndim, 0)
+        extra_axes = tuple(
+            batch_ndim + i
+            for i, axis in enumerate(self.result_axes(component.ndim, supp_axes))
+            if axis in output_supp_axes
+        )
+        return result.sum(axis=extra_axes) if extra_axes else result
+
 
 class LogprobQuery(AbstractLogprobQuery):
     pass

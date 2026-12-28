@@ -369,7 +369,7 @@ def measurable_index_mixture_query(query, expr, value):
 
         logp_val = 0.0
         for i, comp_rv in enumerate(comp_rvs):
-            comp_logp = _mixture_branch_query(query, comp_rv, value, component_supp_axes)
+            comp_logp = query.for_component(comp_rv, value, component_supp_axes)
             if squeeze_axis is not None:
                 comp_logp = pt.squeeze(comp_logp, axis=squeeze_axis)
             logp_val += ifelse(
@@ -379,21 +379,6 @@ def measurable_index_mixture_query(query, expr, value):
             )
 
     return logp_val
-
-
-def _mixture_branch_query(query, branch, value, output_supp_axes):
-    supp_axes = get_support_axes(branch)
-    result = query.with_inferred_result_type(branch, value, supp_axes)
-
-    batch_ndim = max(value.ndim - branch.ndim, 0)
-    extra_axes = tuple(
-        batch_ndim + i
-        for i, axis in enumerate(query.result_axes(branch.ndim, supp_axes))
-        if axis in output_supp_axes
-    )
-    if extra_axes:
-        result = result.sum(axis=extra_axes)
-    return result
 
 
 class MeasurableSwitchMixture(MeasurableElemwise):
@@ -553,8 +538,8 @@ def measurable_conditional_mixture_query(query, expr, value):
         true_branch, false_branch = branches
 
     query = type(query)(query.infer_result_type(expr, value, supp_axes))
-    true_result = _mixture_branch_query(query, true_branch, value, supp_axes)
-    false_result = _mixture_branch_query(query, false_branch, value, supp_axes)
+    true_result = query.for_component(true_branch, value, supp_axes)
+    false_result = query.for_component(false_branch, value, supp_axes)
     if isinstance(op, MeasurableIfElse):
         result = ifelse(cond, true_result, false_result)
     else:

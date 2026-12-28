@@ -597,8 +597,11 @@ def measurable_transform_logcdf_query(query, expr, value):
         return None
 
     if op.measure_kind is MeasureKind.CONTINUOUS:
-        jacobian = transform.log_jac_det(value, *params)
-        result = pt.switch(pt.isnan(jacobian), 0.0 if is_logccdf else -np.inf, result)
+        invalid = pt.isnan(transform.log_jac_det(value, *params))
+        if supp_axes:
+            invalid = pt.atleast_Nd(invalid, n=expr.ndim)
+            invalid = invalid.any(axis=tuple(axis + invalid.ndim - expr.ndim for axis in supp_axes))
+        result = pt.switch(invalid, 0.0 if is_logccdf else -np.inf, result)
     return result
 
 
