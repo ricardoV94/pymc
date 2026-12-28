@@ -28,7 +28,6 @@ from pytensor.tensor.subtensor import Subtensor
 from pytensor.tensor.type_other import none_type_t
 
 from pymc.logprob.abstract import AbstractLogprobQuery, MeasurableOp
-from pymc.logprob.utils import measurable_inputs
 from pymc.pytensorf import expand_inner_graph
 
 
@@ -73,15 +72,6 @@ binding = Binding()
 
 def bindings(fgraph):
     return (out.owner.inputs for out in fgraph.outputs if isinstance(out.owner_op, Binding))
-
-
-def bindings_for_draws(fgraph, draws):
-    """Include equations on these draws and leave downstream distributions outside."""
-    return {
-        rv: value
-        for rv, value in bindings(fgraph)
-        if (inputs := set(measurable_inputs([rv]))) and inputs.issubset(draws)
-    }
 
 
 def bound_value(fgraph, var):

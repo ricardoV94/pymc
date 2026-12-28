@@ -41,8 +41,9 @@ import numpy as np
 import pytensor.tensor as pt
 
 from pytensor.compile.mode import optdb
-from pytensor.graph.basic import AtomicVariable, Variable
+from pytensor.graph.basic import Variable
 from pytensor.graph.fg import FunctionGraph
+from pytensor.graph.replace import graph_replace, vectorize_graph
 from pytensor.graph.rewriting.basic import (
     GraphRewriter,
     SequentialGraphRewriter,
@@ -56,7 +57,6 @@ from pytensor.graph.rewriting.db import (
     SequenceDB,
     TopoDB,
 )
-from pytensor.graph.traversal import ancestors
 from pytensor.tensor.basic import Alloc
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.random.rewriting import local_subtensor_rv_lift
@@ -83,6 +83,7 @@ from pymc.logprob.abstract import (
     _logccdf_helper,
     _logcdf_helper,
     _logprob_helper,
+    logprob_query,
 )
 from pymc.logprob.conditioning import (
     ConditioningRewriter,
@@ -92,6 +93,7 @@ from pymc.logprob.conditioning import (
     seed_conditioning,
 )
 from pymc.logprob.utils import DiracDelta
+from pymc.pytensorf import get_symbolic_rv_shapes
 
 inc_subtensor_ops = (IncSubtensor, AdvancedIncSubtensor)
 subtensor_ops = (AdvancedSubtensor, Subtensor)
@@ -393,26 +395,37 @@ def rewrite_logprob_queries(
     **kwargs,
 ) -> list[Variable]:
     """Rewrite probability queries and restore their supplied value graphs."""
-    query_nodes = [var.owner for var in queries if isinstance(var.owner_op, AbstractLogprobQuery)]
-    cloned_values = {}
+    # Keep even constant observations symbolic, without replacing other uses
+    # of the same variable in the distribution's parameters.
+    value_inputs = {}
     for value in rv_values.values():
-        if value in cloned_values:
+        if value in value_inputs:
             raise ValueError(
                 f"Multiple random variables are bound to the same value variable {value}"
             )
-        cloned_values[value] = value.clone()
-    for node in query_nodes:
-        value = node.inputs[1]
-        if value not in cloned_values:
-            cloned_values[value] = value.clone()
-    memo = cloned_values.copy()
-    outputs = [*queries, *(binding(rv, value) for rv, value in rv_values.items())]
-    inputs = [
-        var
-        for var in ancestors(outputs, blockers=cloned_values)
-        if not isinstance(var, AtomicVariable) and (var.owner is None or var in cloned_values)
-    ]
-    fgraph = FunctionGraph(inputs, outputs, copy_inputs=False, copy_orphans=False, memo=memo)
+        value_inputs[value] = value.type(name=value.name)
+
+    outputs = list(queries)
+    evaluations = []
+    for i, query in enumerate(queries):
+        if not isinstance(query.owner_op, AbstractLogprobQuery):
+            continue
+        op, rv, point = query.owner_op_and_inputs
+        value = rv_values.get(rv, point) if isinstance(op, LogprobQuery) else point
+        if value not in value_inputs:
+            value_inputs[value] = value.type(name=value.name)
+        if point is not value:
+            # Derive the density with the same input used by inversion.
+            point = pt.atleast_Nd(point, n=value.ndim)
+            batch_ndim = point.ndim - value.ndim
+            if point.type.broadcastable[batch_ndim:] != value.type.broadcastable:
+                [shape] = get_symbolic_rv_shapes([rv])
+                point = pt.broadcast_to(point, (*point.shape[:batch_ndim], *shape))
+            evaluations.append((i, value_inputs[value], point))
+            op = logprob_query
+        outputs[i] = op(rv, value_inputs[value])
+    outputs.extend(binding(rv, value_inputs[value]) for rv, value in rv_values.items())
+    fgraph = FunctionGraph(outputs=outputs, copy_inputs=False, copy_orphans=False)
     fgraph.logprob_kwargs = kwargs
     if ir_rewriter is None:
         ir_rewriter = logprob_rewrites_db.query(logprob_rewrites_basic_query)
@@ -438,9 +451,17 @@ def rewrite_logprob_queries(
             )
             raise NotImplementedError(f"{measure} method not implemented for {rv.owner_op}")
 
-    fgraph.replace_all(
-        ((clone, value) for value, clone in cloned_values.items()), import_missing=True
-    )
+    # Only the requested term sees the new point. All other consumers keep
+    # using the observation, including those reached through an inverse.
+    if evaluations:
+        terms = list(fgraph.outputs)
+        for i, value_input, point in evaluations:
+            if point.ndim > value_input.ndim:
+                terms[i] = vectorize_graph(terms[i], {value_input: point})
+            else:
+                terms[i] = graph_replace(terms[i], {value_input: point}, strict=False)
+        fgraph = FunctionGraph(outputs=terms, clone=False)
+    fgraph.replace_all(((inp, value) for value, inp in value_inputs.items()), import_missing=True)
     return fgraph.outputs
 
 

@@ -72,7 +72,7 @@ from pymc.logprob.abstract import (
     get_measure_kind,
     get_support_axes,
 )
-from pymc.logprob.conditioning import bindings_for_draws, bound_value, has_stochastic_ancestor
+from pymc.logprob.conditioning import bindings, bound_value, has_stochastic_ancestor
 from pymc.logprob.rewriting import (
     local_lift_DiracDelta,
     query_rewriter,
@@ -454,7 +454,11 @@ def invert_ifelse(fgraph, node):
     if not draws:
         return None
     # Include equations such as X + Y alongside ifelse(g, X, Y).
-    known = bindings_for_draws(fgraph, draws)
+    known = {
+        rv: value
+        for rv, value in bindings(fgraph)
+        if (inputs := set(measurable_inputs([rv]))) and inputs.issubset(draws)
+    }
     if not all(out in known for out in node.outputs):
         return None
     queries = [

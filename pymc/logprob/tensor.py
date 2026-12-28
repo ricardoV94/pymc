@@ -38,13 +38,18 @@ import numpy as np
 
 from pytensor import tensor as pt
 from pytensor.assumptions.specify import SpecifyAssumptions
+from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.ops import DeepCopyOp
-from pytensor.graph.replace import graph_replace, vectorize_graph
+from pytensor.graph.basic import AtomicVariable
+from pytensor.graph.fg import FunctionGraph
+from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting.basic import node_rewriter
+from pytensor.graph.traversal import graph_inputs
 from pytensor.scalar.basic import Cast
 from pytensor.tensor import TensorVariable
 from pytensor.tensor.basic import Alloc, Join, MakeVector, ScalarFromTensor, Split
 from pytensor.tensor.elemwise import DimShuffle
+from pytensor.tensor.random.op import RNGConsumerOp
 from pytensor.tensor.random.rewriting import (
     local_dimshuffle_rv_lift,
 )
@@ -64,22 +69,21 @@ from pymc.logprob.abstract import (
     get_combined_measure_kind,
     get_measure_kind,
     get_support_axes,
-    logprob_query,
 )
 from pymc.logprob.censoring import MeasurableRound
 from pymc.logprob.conditioning import (
+    binding,
     bindings,
-    bindings_for_draws,
     has_stochastic_ancestor,
     inversion_rewriter,
 )
 from pymc.logprob.rewriting import (
+    inversion_rewrites_db,
     joint_query_terms,
     logprob_rewrites_db,
     measurable_ir_rewrites_db,
     query_replacements,
     query_rewriter,
-    register_algebraic,
     register_inversion,
     register_logprob_query,
     register_measurable_ir,
@@ -110,53 +114,6 @@ def split_joined_value(op: Join | MakeVector, components, value, *, broadcast_ax
     if broadcast_axis and value.type.shape[axis] == 1:
         value = pt.broadcast_to(value, (*value.shape[:axis], sum(sizes), *value.shape[axis + 1 :]))
     return pt.split(value, sizes, n_splits=len(components), axis=axis)
-
-
-@register_algebraic("tensor")
-@node_rewriter([Join, MakeVector])
-def joint_stack_logp(fgraph, node):
-    """Derive one joint density and evaluate it at each requested point."""
-    [expr] = node.outputs
-    queries = [q for q, i in fgraph.clients[expr] if i == 0 and isinstance(q.op, LogprobQuery)]
-    if not queries or not has_shared_measurable_ancestors(node.inputs):
-        return None
-
-    # In stack([X + Y, X]), the second entry supplies X for the first.
-    # Other observations on the same draws still apply at every point.
-    draws = set(measurable_inputs(node.inputs))
-    known = bindings_for_draws(fgraph, draws)
-    point = expr.type()
-    known[expr] = point
-
-    # Leave parameters of the stack's draws connected to the outer graph.
-    parents = measurable_inputs(inp for draw in draws for inp in draw.owner.inputs)
-    parameters = {rv: rv.type() for rv in parents if rv not in draws}
-
-    # The ordinary Join rules can score the bound stack without building another template.
-    try:
-        [logp] = rewrite_logprob_queries(
-            [logprob_query(expr, point)],
-            known | parameters,
-            ir_rewriter=logprob_rewrites_db.query("+basic", "-joint_stack_logp"),
-            **fgraph.logprob_kwargs,
-        )
-    except NotImplementedError:
-        return None
-
-    outer = {v: rv for rv, v in parameters.items()}
-    terms = {}
-    for query in queries:
-        value = pt.atleast_Nd(query.inputs[1], n=expr.ndim)
-        batch_ndim = value.ndim - expr.ndim
-        if value.type.broadcastable[batch_ndim:] != expr.type.broadcastable:
-            [shape] = resolve_shapes([expr.shape])
-            value = pt.broadcast_to(value, (*value.shape[:batch_ndim], *shape))
-        replacements = {point: value, **outer}
-        if batch_ndim:
-            terms[query] = vectorize_graph(logp, replacements)
-        else:
-            terms[query] = graph_replace(logp, replacements, strict=False)
-    return query_replacements(terms)
 
 
 @register_inversion("tensor")
@@ -242,6 +199,75 @@ def measurable_stack_query(query, expr, value):
     if op.axis in result_axes:
         return pt.concatenate(results, axis=batch_ndim + result_axes.index(op.axis))
     return pt.add(*results)
+
+
+class MeasurableDependentStack(MeasurableOp, OpFromGraph):
+    """A stack whose components must be conditioned together."""
+
+
+def stack_parameters(draws):
+    """Keep parents of the stack's draws connected to the outer graph."""
+    draws = set(draws)
+    inputs = (inp for draw in draws for inp in draw.owner.inputs)
+    return set(measurable_inputs(inputs, op_type=RNGConsumerOp)) - draws
+
+
+@register_measurable_ir("tensor")
+@node_rewriter([Join, MakeVector])
+def find_dependent_stacks(fgraph, node):
+    if isinstance(node.op, MeasurableOp) or not has_shared_measurable_ancestors(node.inputs):
+        return None
+
+    # In stack([X + Y, X]), the second entry supplies X for the first.
+    # Check measurability with that information available only inside the stack.
+    draws = list(measurable_inputs(node.inputs, op_type=RNGConsumerOp))
+    params = {rv: rv.type() for rv in stack_parameters(draws)}
+    stack = clone_replace(node.outputs[0], replace=params)
+    inner = FunctionGraph(outputs=[stack, binding(stack, stack.type())], clone=False)
+    try:
+        inversion_rewrites_db.query("+basic").rewrite(inner)
+        measurable_ir_rewrites_db.query("+basic", "-find_dependent_stacks").rewrite(inner)
+    except NotImplementedError:
+        return None
+    stack = inner.outputs[0]
+    if not isinstance(stack.owner_op, MeasurableMakeVector | MeasurableJoin):
+        return None
+
+    # Preserve the expression that was recognized, leaving the draws visible
+    # to other consumers that may share them.
+    inputs = [
+        *draws,
+        *(
+            var
+            for var in graph_inputs(node.outputs, blockers=draws)
+            if not isinstance(var, AtomicVariable)
+        ),
+    ]
+    op = MeasurableDependentStack(inputs, node.outputs)
+    op.supp_axes = get_support_axes(stack)
+    op.measure_kind = get_measure_kind(stack)
+    return [op(*inputs)]
+
+
+@register_logprob_query("tensor")
+@node_rewriter([LogprobQuery])
+def dependent_stack_query(fgraph, node):
+    expr, value = node.inputs
+    if not isinstance(expr.owner_op, MeasurableDependentStack):
+        return None
+    [stack] = expr.owner_op.fgraph.bind(expr.owner.inputs)
+    draws = measurable_inputs(expr.owner.inputs, op_type=RNGConsumerOp)
+    known = {rv: rv for rv in stack_parameters(draws)}
+    known[stack] = stack.type()
+    try:
+        return rewrite_logprob_queries(
+            [node.op(stack, value)],
+            known,
+            ir_rewriter=logprob_rewrites_db.query("+basic", "-find_dependent_stacks"),
+            **fgraph.logprob_kwargs,
+        )
+    except NotImplementedError:
+        return None
 
 
 @register_inversion("tensor")

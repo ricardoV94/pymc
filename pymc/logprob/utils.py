@@ -166,15 +166,15 @@ def has_shared_measurable_ancestors(components, *, blockers=()):
     return False
 
 
-def measurable_inputs(inputs):
-    """Find the first measurable variables along each path through a tensor expression."""
+def measurable_inputs(inputs, *, op_type=MeasurableOp):
+    """Find the first matching variables along each path through a tensor expression."""
 
     def expand_fn(var):
-        if var.owner and not isinstance(var.owner.op, MeasurableOp):
+        if var.owner and not isinstance(var.owner.op, op_type):
             return var.owner.inputs
         return []
 
-    return (var for var in walk(inputs, expand_fn, False) if isinstance(var.owner_op, MeasurableOp))
+    return (var for var in walk(inputs, expand_fn, False) if isinstance(var.owner_op, op_type))
 
 
 def check_potential_measurability(inputs: Iterable[TensorVariable]) -> bool:

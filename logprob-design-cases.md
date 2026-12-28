@@ -83,14 +83,26 @@ with dummy values. `find_measurable_stacks` protects the resulting components
 with `PromisedValuedRV`. The logp methods later substitute component values
 in the derived terms.
 
-On this branch, [`joint_stack_logp`](pymc/logprob/tensor.py) collects the
-direct logp requests for a dependent stack. It binds one symbolic point
-and lets ordinary inversion and density rewrites finish the joint logp
-inside a temporary graph. It uses `graph_replace` for points of the same
-rank and `vectorize_graph` for additional leading evaluation dimensions.
-This misses queries introduced later. For example, by the time the
-rewrite for `exp(S)` asks for the logp of `S`, conditioning may already
-have replaced `X + Z` with `1 + Z`.
+On this branch, [`rewrite_logprob_queries`](pymc/logprob/rewriting.py)
+gives the binding and the logp query the same fresh symbolic input.
+For example, if we observe `T = exp(S)` at `t`, inversion expresses
+`X` as `log(t_)[1]` in terms of that input `t_`. To score `T` at `u`,
+we substitute `u` for `t_` in the finished logp of `T` alone. The logp
+of `C` still uses `t`. This works even when the query for `S` only
+appears after inversion.
+
+When the entries still depend on each other, the stack itself tells them
+that all their values will be available together. For example, `X + Z`
+can be scored once the second entry supplies `X`. The stack can make this
+assumption before it knows whether a query will arrive through `exp`, a
+branch of `IfElse`, or directly.
+
+[`find_dependent_stacks`](pymc/logprob/tensor.py) checks this with a
+symbolic binding in a temporary graph. It keeps the original calculation
+in a PyTensor `OpFromGraph` with the draws as explicit inputs. That lets
+other expressions see which draws they share. A logp query runs the
+local calculation at the requested point. Only an observation can supply
+values to consumers outside the stack.
 
 Consider observing `exp(W) = w` alongside the stack. If `X ~ Normal(W, 1)`,
 the mean should stay connected to the outer `W` so it can become `log(w)`.

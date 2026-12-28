@@ -74,11 +74,12 @@ Two kinds of information travel through the graph.
 
 ## Trace the rewrites
 
-`rewrite_logprob_queries` in `rewriting.py` creates a PyTensor `FunctionGraph`.
-It temporarily replaces supplied value expressions with input variables and
-restores the original expressions after rewriting. Each query is an output.
-A temporary `Binding(rv, value)` graph output records each known value.
-It contributes no logp and leaves the original expression available to queries.
+`rewrite_logprob_queries` in `rewriting.py` creates a PyTensor `FunctionGraph`
+with one output per query. A temporary `Binding(rv, value)` output records
+each observation and contributes no logp. The binding and the logp query
+for that expression share a fresh symbolic input. If the caller asks for
+the logp at a different point, PyMC substitutes that point in the resulting
+term alone. Other terms still use the observation.
 
 ### 1. Substitute observations and recover inputs
 
